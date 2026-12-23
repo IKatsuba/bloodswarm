@@ -66,3 +66,7 @@ A replay re-runs the simulation, so changing a rule or a constant in `world.bloo
 ## Credits
 
 Bloodswarm exists thanks to [Blood](https://github.com/anomalyco/blood) and the people who make it. The simulation, the renderer, the MCP server and the agent launcher are all Blood, on its standard library and its `terminal`, `ui.tokens` and `http` packages. It all compiles to one binary of about 1.5 MB that needs nothing but the system library.
+
+## License
+
+[MIT](LICENSE)
