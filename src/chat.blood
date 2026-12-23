@@ -1,0 +1,88 @@
+/// The panel beside the arena where the agents talk.
+namespace bloodswarm
+
+priv const CHAT_LEAST: u64 = 30
+priv const CHAT_MOST: u64 = 52
+
+/// Columns the panel takes of `cols`; 0 when there is no room for it.
+pub fn chat_width(cols: u64) -> u64 {
+    if cols < 90 { 0 } else { std.num.clamp(cols / 4, CHAT_LEAST, CHAT_MOST) }
+}
+
+priv struct Row { team: Team, text: str, head: bool, voice: Voice }
+
+/// Cuts `text` into lines of at most `room` columns, between words where it can.
+priv fn wrap(text: str, room: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let wide: u64 = 0
+    for word in text.split(" ") {
+        if word == "" { continue }
+        let w = std.text.str_width(word)
+        if wide > 0 && wide + 1 + w > room { out.push(std.mem.take(mut line)); wide = 0 }
+        if wide > 0 { line.push(" "); wide += 1 }
+        if w <= room { line.push(word); wide += w; continue }
+        // A word wider than the panel is cut wherever it must be.
+        for c in word.chars() {
+            let one = ""
+            std.text.push_scalar(mut one, c)
+            let cw = std.text.str_width(one)
+            if wide + cw > room { out.push(std.mem.take(mut line)); wide = 0 }
+            line.push(one)
+            wide += cw
+        }
+    }
+    if line != "" { out.push(line) }
+    out
+}
+
+/// The rows of one message, under its speaker's name unless they spoke just before.
+priv fn message(w: World, i: u64, names: (str, str), room: u64) -> Vec<Row> {
+    let c = w.chat[i]
+    let out: Vec<Row> = []
+    if i == 0 || w.chat[i - 1].team != c.team {
+        // A free row above, but not at the very top.
+        if i > 0 { out.push(Row { team: c.team, text: "", head: false, voice: .Note }) }
+        let name = if c.team is .Red { names.0 } else { names.1 }
+        out.push(Row { team: c.team, text: if name == "" { c.team.name() } else { "${c.team.name()}  $name" }, head: true, voice: c.voice })
+    }
+    let text = if c.voice is .Taunt { "“${c.text}”" } else { c.text.clone() }
+    for line in wrap(text, room) { out.push(Row { team: c.team, text: line.clone(), head: false, voice: c.voice }) }
+    out
+}
+
+/// Writes the newest messages at the bottom of `r`, `back` messages up from the last. The older they
+/// are, the darker.
+pub fn Painter.chat(p: Painter, mut g: terminal.Grid, r: ui.tokens.Area, w: World, names: (str, str), back: u64) {
+    let x = r.x.to_u64() + 2
+    let top = r.y.to_u64() + 1
+    let room = r.w.to_u64() - 4
+    let foot = r.y.to_u64() + r.h.to_u64()
+    if w.chat.len() == 0 { let _ = p.text(mut g, x, foot - 1, room, "nobody has said a word yet", DIM_INK); return }
+    let y = foot
+    let i = w.chat.len() - std.num.min(back, w.chat.len() - 1)
+    while i > 0 && y > top {
+        i -= 1
+        let rows = message(w, i, names, room)
+        let k = rows.len()
+        while k > 0 && y > top {
+            k -= 1
+            y -= 1
+            let row = rows[k]
+            let c = if row.head { ink(row.team) } else { match row.voice {
+                .Say => Rgb { r: 206.0, g: 208.0, b: 218.0 },
+                .Taunt => mix(ink(row.team), WHITE_INK, 0.2),
+                .Note => GREY_INK,
+            } }
+            let up = (y - top).to_f32() / (foot - top).to_f32()
+            let _ = p.text(mut g, x, y, room, row.text, mix(NIGHT, c, std.num.min(0.25 + up * 1.2, 1.0)), row.head, row.voice is .Taunt && !row.head)
+        }
+    }
+    if back > 0 { let _ = p.text(mut g, x, foot - 1, room, "↓ $back newer", WHITE_INK, true) }
+}
+
+test "text wraps between words and long words are cut" {
+    assert wrap("one two three", 7) == ["one two", "three"]
+    assert wrap("abcdefgh ij", 4) == ["abcd", "efgh", "ij"]
+    assert wrap("", 5).len() == 0
+}

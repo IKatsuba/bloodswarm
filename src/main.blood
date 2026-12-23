@@ -1,0 +1,313 @@
+/// `bloodswarm`: the arena in this terminal, its MCP server beside it.
+namespace bloodswarm
+
+priv const USAGE: str = """
+    usage: bloodswarm [--red WHO] [--cyan WHO] [--port N] [--seed N] [--log FILE]
+           bloodswarm demo              two bots
+           bloodswarm replay FILE       watch a saved match
+           bloodswarm bench [MATCHES] [FIRST_SEED]   bot matches without a screen: balance and speed
+
+    WHO is claude, codex or cursor, with a model after a colon if you like (claude:opus,
+    codex:gpt-6.3-astra), or bot, or mcp for an agent you connect yourself to
+    http://127.0.0.1:4242/mcp/red or /mcp/cyan. Name both and the fight starts at once;
+    otherwise the lobby asks.
+    """
+
+/// How far the seeds of the lobby's matches are from the real ones.
+priv const STAGE: u64 = 7_000_000
+
+priv const FRAME_NS: u64 = 1_000_000_000 / 60
+
+priv struct Setup {
+    port: u64 = 4242
+    red: Option<Pick> = .None
+    cyan: Option<Pick> = .None
+    seed: u64 = 0
+    log: str = "last-match.swarm"
+    replay: Option<Replay> = .None
+}
+
+pub struct BadArgs { why: str }
+
+priv fn who(text: str) -> Option<Pick> needs { std.sys.Env, std.sys.Fs } fails { BadArgs } {
+    let .Some(p) = Pick.parse(text) else { fail BadArgs { why: "no such fighter: $text" } }
+    if !p.runtime.installed() { fail BadArgs { why: "${p.runtime.name()} is not installed" } }
+    .Some(p)
+}
+
+priv fn setup(args: Vec<str>) -> Setup needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { BadArgs } {
+    let s = Setup { seed: std.sys.Clock.now() % 1_000_000 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "demo" { s.red = who("bot")?; s.cyan = who("bot")?; i += 1; continue }
+        if i + 1 >= args.len() { fail BadArgs { why: "unknown option or missing value: $a" } }
+        let v = args[i + 1]
+        if a == "--port" {
+            s.port = std.num.parse_u64(v) ?? 0
+            if s.port == 0 || s.port > 65535 { fail BadArgs { why: "bad port: $v" } }
+        } else if a == "--seed" {
+            let n: Option<u64> = try std.num.parse_u64(v)
+            let .Some(seed) = n else { fail BadArgs { why: "bad seed: $v" } }
+            s.seed = seed
+        } else if a == "--log" { s.log = v.clone() }
+        else if a == "--red" { s.red = who(v)? }
+        else if a == "--cyan" { s.cyan = who(v)? }
+        else { fail BadArgs { why: "unknown option: $a $v" } }
+        i += 2
+    }
+    s
+}
+
+priv fn bench(matches: u64, first: u64) needs { std.sys.Stdio } {
+    let red: u64 = 0
+    let ticks: u64 = 0
+    let t0 = std.perf.now_ns()
+    for seed in first..first + matches {
+        let w = bot_match(seed)
+        let who = if w.winner is .Some(t) { t.name() } else { "draw" }
+        if who == "RED" { red += 1 }
+        ticks += w.tick
+        std.sys.Stdio.eprintln("seed $seed: $who ${w.red.count}:${w.cyan.count} after ${w.tick / TPS}s")
+    }
+    let took = std.perf.now_ns() - t0
+    std.sys.Stdio.eprintln("red won $red of $matches; ${took / std.num.max(ticks, 1) / 1000} us a tick")
+    // The same for painting a full 160x100 arena.
+    let w = World.new(1)
+    let p = Painter.new()
+    let g = terminal.new_grid(160, 54)
+    let t1 = std.perf.now_ns()
+    for _ in 0..200 { p.paint(mut g, w, Readout { fps: 60, red: "", cyan: "", names: ("", "") }) }
+    std.sys.Stdio.eprintln("${(std.perf.now_ns() - t1) / 200_000} us a frame painted")
+}
+
+priv fn think(l: Link, p: Pick, team: Team, port: u64) -> str {
+    if p.runtime is .Bot { return "" }
+    if !l.seen { return if p.runtime is .Own { "connect to http://127.0.0.1:$port/mcp/${if team is .Red { "red" } else { "cyan" }}" } else { "${p.label()} connecting" } }
+    "${l.calls} moves · thinks ${l.think_ms / 1000}.${l.think_ms % 1000 / 100}s"
+}
+
+/// An agent the viewer connected goes by the name it gave.
+priv fn name(l: Link, p: Pick) -> str { if p.runtime is .Own && l.client != "" { l.client.clone() } else { p.label() } }
+
+/// The way to the agents: a job for each corner, and the round, which moving on ends the last one's.
+priv struct Corners { red: std.sync.Channel<Job>, cyan: std.sync.Channel<Job>, round: std.sync.Atomic<u64> }
+
+/// Sends the picked fighters into a fresh world.
+priv fn begin(arena: std.sync.Mutex<Arena>, to: Corners, red: Pick, cyan: Pick, s: Setup) needs { std.sys.Env, std.sys.Fs } {
+    let round = to.round.fetch_add(1, .AcqRel) + 1
+    arena.with { mut a =>
+        a.world = World.new(s.seed)
+        a.red = Link {}
+        a.cyan = Link {}
+        a.world.hear(.Red, .Note, "${red.label()} plays RED")
+        a.world.hear(.Cyan, .Note, "${cyan.label()} plays CYAN")
+    }
+    for team in [Team.Red, Team.Cyan] {
+        let pick = if team is .Red { red } else { cyan }
+        if pick.runtime is .Bot | .Own { continue }
+        let ready: Option<Job> = try Job.ready(pick, team, round, s.port)
+        if ready is .Some(job) {
+            let _ = if team is .Red { to.red.try_send(job.clone()) } else { to.cyan.try_send(job.clone()) }
+        } else { arena.with { mut a => a.world.hear(team, .Note, "no folder to start ${pick.label()} in") } }
+    }
+}
+
+/// Writes the match to `s.log` if one was played. Returns whether there is a file to speak of.
+priv fn keep(arena: std.sync.Mutex<Arena>, s: Setup) -> bool needs { std.sys.Fs } {
+    let text = arena.with { a => if a.world.phase is .Waiting { "" } else { a.world.save() } }
+    if text == "" || s.replay.is_some() { return false }
+    let done: Option<bool> = try { std.sys.write_text(s.log, text)?; true }
+    done ?? false
+}
+
+/// The screen loop, until the viewer quits. Returns whether a match was saved.
+priv fn show(arena: std.sync.Mutex<Arena>, to: Corners, mut s: Setup) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs } {
+    let red = s.red ?? Pick { runtime: .Claude }
+    let cyan = s.cyan ?? Pick { runtime: .Codex }
+    let lobby = Lobby.open(red, cyan)
+    let choosing = s.replay.is_none() && (s.red.is_none() || s.cyan.is_none())
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+    let p = Painter.new()
+    let red_bot = Bot.new(.Red, s.seed)
+    let cyan_bot = Bot.new(.Cyan, s.seed)
+    // Two bots fight behind the lobby.
+    let stage = bot_stage(s.seed + STAGE)
+    let rx: [u8; 4096] = [0; 4096]
+    let rev: u64 = 0
+    let from = std.perf.now_ns()
+    let due: u64 = 0
+    let fps: u64 = 60
+    let second = from
+    let frames: u64 = 0
+    let chat = true
+    let back: u64 = 0
+    let saved = false
+    let open = h.is_tty()
+    if open && !choosing && s.replay.is_none() { begin(arena, to, red, cyan, s) }
+    while open {
+        let start = std.perf.now_ns()
+        let want = (start - from) * TPS / 1_000_000_000
+        // A stall slows the match down rather than making it leap.
+        if want > due + 4 { from += (want - due - 4) * 1_000_000_000 / TPS; want = due + 4 }
+        if choosing {
+            while due < want {
+                if stage.world.phase is .Over { stage = bot_stage(stage.world.seed + 1) }
+                stage.step()
+                p.sparks(stage.world)
+                due += 1
+            }
+            p.paint(mut u.grid, stage.world, Readout { fps, red: "", cyan: "", names: ("", ""), lobby: true })
+            arena.with { a => lobby.learn(a.cursor_models) }
+            lobby.paint(p, mut u.grid)
+        } else { arena.with { mut a =>
+            while due < want {
+                if s.replay is .Some(_) { play_back(mut s, mut a.world) } else {
+                    if a.world.phase is .Waiting && (red.runtime is .Bot || a.red.seen) && (cyan.runtime is .Bot || a.cyan.seen) { a.world.start() }
+                    if red.runtime is .Bot { red_bot.play(mut a.world) }
+                    if cyan.runtime is .Bot { cyan_bot.play(mut a.world) }
+                }
+                a.world.step()
+                p.sparks(a.world)
+                due += 1
+            }
+            let r = Readout {
+                fps, replay: s.replay.is_some(), chat, back,
+                red: if s.replay.is_some() { "" } else { think(a.red, red, .Red, s.port) },
+                cyan: if s.replay.is_some() { "" } else { think(a.cyan, cyan, .Cyan, s.port) },
+                names: if s.replay.is_some() { ("", "") } else { (name(a.red, red), name(a.cyan, cyan)) },
+            }
+            p.paint(mut u.grid, a.world, r)
+        } }
+        rev += 1
+        let n = u.present(rev)
+        if !h.show(mut u, n) { break }
+        frames += 1
+        if start - second >= 1_000_000_000 {
+            fps = frames * 1_000_000_000 / (start - second)
+            frames = 0
+            second = start
+        }
+        let next = start + FRAME_NS
+        loop {
+            let got = h.read(next, mut rx)
+            if got < 0 { open = false; break }
+            // Nothing read still goes to the decoder: a lone Escape is one only once no more follows it.
+            u.keys_from_host(h)
+            let input = rx[0..got.to_u64()]
+            loop {
+                match u.read_event(input) {
+                    .None => break,
+                    .Key { code, mods, kind, .. } => {
+                        if kind == terminal.KEY_RELEASE { continue }
+                        if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { open = false; continue }
+                        if choosing {
+                            match lobby.key(code) {
+                                .Stay => {},
+                                .Leave => open = false,
+                                .Fight => {
+                                    red = lobby.pick(.Red)
+                                    cyan = lobby.pick(.Cyan)
+                                    choosing = false
+                                    back = 0
+                                    begin(arena, to, red, cyan, s)
+                                },
+                            }
+                            continue
+                        }
+                        // The same keys on a Cyrillic layout.
+                        let key: u32 = match code { 0x439 => 'q', 0x441 => 'c', 0x43A => 'r', _ => code }
+                        if key == 'q' || key == terminal.KEY_ESCAPE { open = false }
+                        else if key == 'c' { chat = !chat }
+                        else if key == terminal.KEY_PAGE_UP || key == terminal.KEY_UP {
+                            let most = arena.with { a => a.world.chat.len() }
+                            back = std.num.min(back + 1, if most == 0 { 0 } else { most - 1 })
+                        } else if key == terminal.KEY_PAGE_DOWN || key == terminal.KEY_DOWN { if back > 0 { back -= 1 } }
+                        else if s.replay is .None {
+                            if key == ' ' { arena.with { mut a => a.world.start() } }
+                            if key == 'r' && !arena.with({ a => a.world.phase is .Live }) {
+                                if keep(arena, s) { saved = true }
+                                // Moving the round on sends the last fight's agents away.
+                                let _ = to.round.fetch_add(1, .AcqRel)
+                                s.seed += 1
+                                red_bot = Bot.new(.Red, s.seed)
+                                cyan_bot = Bot.new(.Cyan, s.seed)
+                                arena.with { mut a => a.world = World.new(s.seed) }
+                                choosing = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if !open || std.perf.now_ns() >= next { break }
+        }
+    }
+    let _ = terminal.Host.close(move h)
+    keep(arena, s) || saved
+}
+
+priv fn play_back(mut s: Setup, mut w: World) {
+    let .Some(r) = std.mem.replace(mut s.replay, .None) else { return }
+    r.play(mut w)
+    s.replay = .Some(r)
+}
+
+/// The screen with the MCP server and both corners beside it. The port is taken before the screen
+/// opens, so a busy one fails while there is still a plain terminal to say so on.
+priv fn host(arena: std.sync.Mutex<Arena>, to: Corners, mut s: Setup) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } fails { std.sys.IoError } {
+    let (pending, handle) = mcp_bind(s.port.to_u16())?
+    let saved = scope {
+        let server = fork { mcp_run(pending, arena) }
+        let red = fork { corner(.Red, to.red, to.round, arena) }
+        let cyan = fork { corner(.Cyan, to.cyan, to.round, arena) }
+        let models = fork { scout(to.round, arena) }
+        let saved = show(arena, to, mut s)
+        let _ = to.round.fetch_add(1, .AcqRel)
+        to.red.close()
+        to.cyan.close()
+        handle.shutdown()
+        let _ = std.tasks.Task.join_ok(move server)
+        std.tasks.Task.join_ok(move red)
+        std.tasks.Task.join_ok(move cyan)
+        std.tasks.Task.join_ok(move models)
+        saved
+    }
+    mcp_close(move pending, move handle)
+    saved
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.eprintln(USAGE); return 0 }
+        if args.len() > 0 && args[0] == "bench" {
+            bench(if args.len() > 1 { std.num.parse_u64(args[1]) ?? 10 } else { 10 }, if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 })
+            return 0
+        }
+        let s = Setup {}
+        if args.len() == 2 && args[0] == "replay" {
+            let read: Option<str> = try std.sys.Fs.read_text(args[1])
+            let .Some(text) = read else { std.sys.Stdio.eprintln("cannot read ${args[1]}"); return 1 }
+            s.replay = try Replay.parse(text)
+            if s.replay is .Some(r) { s.seed = r.seed } else { std.sys.Stdio.eprintln("${args[1]} is not a saved match"); return 1 }
+        } else {
+            s = try { setup(args)? } catch { BadArgs { why } => { std.sys.Stdio.eprintln("$why\n$USAGE"); return 2 } }
+        }
+        let arena: std.sync.Mutex<Arena> = std.sync.Mutex.new(Arena { world: World.new(s.seed) })
+        let to = Corners { red: std.sync.Channel.new(0), cyan: std.sync.Channel.new(0), round: std.sync.Atomic.new(0) }
+        let ran: Option<bool> = if s.replay.is_some() { .Some(show(arena, to, mut s)) } else { try host(arena, to, mut s) }
+        let Corners { red, cyan, round: _ } = move to
+        std.sync.Channel.release(move red)
+        std.sync.Channel.release(move cyan)
+        let _ = std.sync.Mutex.into_inner(move arena)
+        let .Some(saved) = ran else {
+            std.sys.Stdio.eprintln("cannot listen on 127.0.0.1:${s.port}; is another arena running? Try --port N")
+            return 1
+        }
+        if saved { std.sys.Stdio.eprintln("match saved: bloodswarm replay ${s.log}") }
+        0
+    }
+}

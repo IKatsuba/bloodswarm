@@ -1,0 +1,171 @@
+namespace bloodswarm
+
+priv fn live(seed: u64) -> World {
+    let w = World.new(seed)
+    w.start()
+    w
+}
+
+/// A fingerprint of every particle.
+priv fn digest(w: World) -> u64 {
+    let h: u64 = w.x.len()
+    for i in 0..w.x.len() {
+        h = std.rand.splitmix_mix(h ^ w.x[i].to_bits().to_u64() ^ (w.y[i].to_bits().to_u64() << 32))
+        h = std.rand.splitmix_mix(h ^ w.side[i].to_u64())
+    }
+    h
+}
+
+test "the same seed and orders make the same match" {
+    let a = live(7)
+    let b = live(7)
+    for t in 0..200 {
+        if t == 20 {
+            assert a.command(.Red, .Beacon { slot: 1, x: 80.0, y: 50.0, mode: .Pull, radius: 14.0 }).ok
+            assert b.command(.Red, .Beacon { slot: 1, x: 80.0, y: 50.0, mode: .Pull, radius: 14.0 }).ok
+        }
+        a.step()
+        b.step()
+    }
+    assert digest(a) == digest(b)
+    let c = live(8)
+    for _ in 0..200 { c.step() }
+    assert digest(a) != digest(c)
+}
+
+test "a pull beacon brings the swarm" {
+    let w = live(1)
+    assert w.command(.Red, .Beacon { slot: 1, x: 60.0, y: 80.0, mode: .Pull, radius: 14.0 }).ok
+    for _ in 0..480 { w.step() }
+    let near: u64 = 0
+    for i in 0..w.x.len() {
+        let dx = w.x[i] - 60.0
+        let dy = w.y[i] - 80.0
+        if w.side[i] == 0 && dx * dx + dy * dy < 24.0 * 24.0 { near += 1 }
+    }
+    dbg(near)
+    assert near * 10 > w.red.count * 9
+}
+
+test "orders obey cooldowns, energy and ranges" {
+    let w = live(1)
+    assert w.command(.Red, .Beacon { slot: 1, x: 9.0, y: 9.0, mode: .Push, radius: 14.0 }).ok
+    let again = w.command(.Red, .Beacon { slot: 1, x: 9.0, y: 9.0, mode: .Push, radius: 14.0 })
+    assert !again.ok && again.note.contains("cooldown for 1.5s")
+    assert !w.command(.Red, .Beacon { slot: 4, x: 9.0, y: 9.0, mode: .Push, radius: 14.0 }).ok
+    assert !w.command(.Red, .Wall { x1: 0.0, y1: 0.0, x2: 160.0, y2: 100.0 }).ok
+    assert w.command(.Red, .Shockwave { x: 130.0, y: 50.0 }).energy == 0
+    assert w.command(.Red, .Wall { x1: 0.0, y1: 0.0, x2: 10.0, y2: 0.0 }).note.contains("energy")
+    assert w.command(.Cyan, .Beacon { slot: 1, x: 0.0 / 0.0, y: 1.0e30, mode: .Pull, radius: -5.0 }).ok
+    let b = w.cyan.beacons[0]
+    assert w.ground.depth_at(b.x, b.y) < 0.0 && b.radius == 4.0
+}
+
+test "nothing but talk before the start or after the end" {
+    let w = World.new(1)
+    assert !w.command(.Red, .Shockwave { x: 1.0, y: 1.0 }).ok
+    assert w.command(.Red, .Taunt("hi\x1b[2J\nthere")).ok
+    assert w.red.taunt == "hi [2J there"
+    w.start()
+    w.phase = .Over
+    assert !w.command(.Red, .Taunt("gg")).ok
+}
+
+test "a shockwave shows while it charges, then scatters and weakens" {
+    let w = live(1)
+    assert w.command(.Red, .Shockwave { x: 138.0, y: 50.0 }).ok
+    assert w.observe(.Cyan).enemy_shockwaves.len() == 1
+    assert w.observe(.Red).my_shockwaves[0].hits_in_s == 1.5
+    for _ in 0..91 { w.step() }
+    assert w.observe(.Cyan).enemy_shockwaves.len() == 0
+    let weak: u64 = 0
+    for i in 0..w.x.len() { if w.weak[i] > 0 { assert w.side[i] == 1; weak += 1 } }
+    assert weak > 1500
+}
+
+test "a wall stops the enemy and not its owner" {
+    let w = live(1)
+    assert w.command(.Red, .Wall { x1: 116.0, y1: 25.0, x2: 116.0, y2: 75.0 }).ok
+    assert w.command(.Cyan, .Beacon { slot: 1, x: 80.0, y: 50.0, mode: .Pull, radius: 14.0 }).ok
+    let tried: u64 = 0
+    for _ in 0..300 {
+        let before = w.x.clone()
+        w.step()
+        for i in 0..before.len() {
+            // Round the ends is allowed.
+            if w.side[i] != 1 || before[i] < 116.0 || w.y[i] < 27.0 || w.y[i] > 73.0 { continue }
+            if w.x[i] < 115.9 { assert false; return }
+            if w.x[i] < 119.0 { tried += 1 }
+        }
+    }
+    assert tried > 1000
+}
+
+test "nobody ends up in a ridge, even in a shockwave" {
+    let w = live(1)
+    let _ = w.command(.Red, .Shockwave { x: 138.0, y: 50.0 })
+    let _ = w.command(.Red, .Beacon { slot: 1, x: 138.0, y: 50.0, mode: .Vortex, radius: 20.0 })
+    for _ in 0..400 {
+        w.step()
+        for i in 0..w.x.len() { if w.ground.depth_at(w.x[i], w.y[i]) > 0.3 { assert false; return } }
+    }
+}
+
+test "holding a source makes particles and being outnumbered loses them" {
+    let w = live(3)
+    let _ = w.command(.Red, .Beacon { slot: 1, x: 80.0, y: 50.0, mode: .Pull, radius: 12.0 })
+    for _ in 0..900 { w.step() }
+    assert w.observe(.Red).sources[0].holder == "you"
+    assert w.red.count > START_EACH && w.cyan.count == START_EACH
+    // The whole red meets a defence split in two.
+    let _ = w.command(.Cyan, .Beacon { slot: 1, x: 142.0, y: 86.0, mode: .Pull, radius: 14.0 })
+    let _ = w.command(.Cyan, .Beacon { slot: 2, x: 142.0, y: 14.0, mode: .Pull, radius: 14.0 })
+    for _ in 0..600 { w.step() }
+    let _ = w.command(.Red, .Beacon { slot: 1, x: 142.0, y: 86.0, mode: .Pull, radius: 14.0 })
+    for _ in 0..1200 { w.step() }
+    assert w.cyan.count < START_EACH
+    let red: u64 = 0
+    for s in w.side { if s == 0 { red += 1 } }
+    assert red == w.red.count && red + w.cyan.count == w.x.len()
+}
+
+test "a saved match replays to the same end" {
+    let w = World.new(5)
+    let _ = w.command(.Cyan, .Taunt("before the bell"))
+    for _ in 0..30 { w.step() }
+    w.start()
+    let red = Bot.new(.Red, 5)
+    let cyan = Bot.new(.Cyan, 5)
+    for _ in 0..1500 {
+        red.play(mut w)
+        cyan.play(mut w)
+        w.step()
+    }
+    assert w.red.orders > 5
+    let r = Replay.parse(w.save())?
+    let again = World.new(r.seed)
+    for _ in 0..1530 {
+        r.play(mut again)
+        again.step()
+    }
+    assert digest(again) == digest(w)
+    assert again.save() == w.save()
+}
+
+test "a damaged replay is refused" {
+    for bad in ["", "hello", "bloodswarm 1 seed x", "bloodswarm 1 seed 1\n5 red wall 1 2", "bloodswarm 1 seed 1\n5"] {
+        let got: Option<Replay> = try Replay.parse(bad)
+        assert got.is_none()
+    }
+}
+
+test "the clock stops with the match" {
+    let w = live(1)
+    for _ in 0..60 { w.step() }
+    for s in mut w.side { s = 0 }
+    w.red.count += w.cyan.count
+    w.cyan.count = 0
+    for _ in 0..200 { w.step() }
+    assert w.phase is .Over && w.winner is .Some(.Red)
+    assert w.observe(.Red).time_left_s == 179.0
+}

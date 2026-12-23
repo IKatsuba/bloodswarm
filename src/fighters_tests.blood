@@ -1,0 +1,58 @@
+namespace bloodswarm
+
+test "fighters are read from text" {
+    let p = Pick.parse("codex:gpt-6.3-astra") ?? Pick { runtime: .Bot }
+    assert p.runtime is .Codex && p.model == "gpt-6.3-astra" && p.label() == "codex · gpt-6.3-astra"
+    assert (Pick.parse("claude") ?? Pick { runtime: .Bot }).model == ""
+    for bad in ["", "claud", "bot:x", "claude:--dangerous"] { assert Pick.parse(bad).is_none() }
+}
+
+test "only what an agent says to people is heard" {
+    let claude = hear_line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",\"text\":\"Going \\\"in\\\"\"},{\"type\":\"tool_use\",\"name\":\"observe\"}]}}")
+    assert claude.len() == 1 && claude[0].text == "Going \"in\"" && claude[0].voice is .Say
+    let codex = hear_line("{\"type\":\"item.completed\",\"item\":{\"id\":\"1\",\"type\":\"agent_message\",\"text\":\"Hi!\"}}")
+    assert codex.len() == 1 && codex[0].text == "Hi!"
+    assert hear_line("{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"a warning\"}}").len() == 0
+    let failed = hear_line("{\"type\":\"result\",\"is_error\":true,\"result\":\"no such model\"}")
+    assert failed.len() == 1 && failed[0].voice is .Note
+    for junk in ["", "hello", "{", "[]", "{\"type\":5}", "{\"type\":\"assistant\"}"] { assert hear_line(junk).len() == 0 }
+}
+
+test "model lists" {
+    assert codex_models("{\"models\":[{\"slug\":\"a\",\"visibility\":\"list\"},{\"slug\":\"b\",\"visibility\":\"hide\"},{\"slug\":\"c\",\"visibility\":\"list\"}]}") == ["", "a", "c"]
+    assert codex_models("nonsense") == [""]
+    assert cursor_model("auto - Auto (default)") == .Some("auto")
+    assert cursor_model("Available models").is_none()
+}
+
+test "the lobby picks a side, a runtime and a model" {
+    let l = Lobby { runtimes: [.Claude, .Bot], models: [["", "opus", "sonnet"], [""]], red: Choice {}, cyan: Choice { runtime: 1 } }
+    let _ = l.key(terminal.KEY_DOWN)
+    assert l.pick(.Red).model == "opus"
+    for c in "son".chars() { let _ = l.key(c) }
+    assert l.pick(.Red).model == "sonnet"
+    let _ = l.key('x')
+    assert l.key(terminal.KEY_ENTER) is .Stay
+    let _ = l.key(terminal.KEY_BACKSPACE)
+    let _ = l.key(terminal.KEY_TAB)
+    assert l.pick(.Cyan).runtime is .Bot
+    let _ = l.key(terminal.KEY_LEFT)
+    assert l.pick(.Cyan).runtime is .Claude && l.pick(.Cyan).model == ""
+    assert l.key(terminal.KEY_ENTER) is .Fight
+}
+
+test "chat is saved and replayed" {
+    let w = World.new(2)
+    w.hear(.Red, .Say, "first line\nsecond")
+    w.start()
+    w.step()
+    let _ = w.command(.Cyan, .Taunt("boo"))
+    w.hear(.Cyan, .Note, "left")
+    let r = Replay.parse(w.save())?
+    let again = World.new(r.seed)
+    for _ in 0..3 { r.play(mut again); again.step() }
+    assert again.chat.len() == 3
+    assert again.chat[0].text == "first line second" && again.chat[0].voice is .Say
+    assert again.chat[1].voice is .Taunt && again.chat[2].voice is .Note
+    assert again.save() == w.save()
+}

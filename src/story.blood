@@ -1,0 +1,84 @@
+/// How the match is going: one line in plain words, and both sides' shares over time.
+namespace bloodswarm
+
+pub struct Story {
+    seed: u64 = 0
+    tick: u64 = 0
+    /// Red's share of all particles, once a second since the start.
+    past: Vec<f32> = []
+    /// How hard the places were fought over lately, as `PLACES` numbers them.
+    heat: [f32; 7] = [0.0; 7]
+    /// Red's share three seconds ago.
+    was: f32 = 0.5
+    line: str = ""
+    team: Option<Team> = .None
+    /// The tick before which `line` stays.
+    until: u64 = 0
+}
+
+pub fn red_share(w: World) -> f32 { w.red.count.to_f32() / (w.red.count + w.cyan.count).to_f32() }
+
+/// Takes in one tick; call it after every `World.step`.
+pub fn Story.follow(mut s: Story, w: World) {
+    if w.seed != s.seed || w.tick < s.tick { s = Story { seed: w.seed } }
+    s.tick = w.tick
+    if w.phase is .Live && (w.tick - w.started) % TPS == 0 { s.past.push(red_share(w)) }
+    for h in mut s.heat { h *= 0.985 }
+    for i in w.flips { s.heat[w.place_at(w.x[i], w.y[i])] += 1.0 }
+    s.speak(w)
+    if w.tick % 180 == 0 { s.was = red_share(w) }
+}
+
+priv fn Story.say(mut s: Story, w: World, team: Option<Team>, move line: str, ticks: u64) {
+    s.line = line
+    s.team = team
+    s.until = w.tick + ticks
+}
+
+/// What one event means, or "" when it is not worth a line.
+priv fn tell(e: Event) -> str {
+    let .Some(t) = e.team else { return "" }
+    let who = t.name()
+    let place = place_name(e.place)
+    match e.what {
+        .Took(k) => "$who takes ${place_name(k)}",
+        .Burned(n) => if n == 0 { "$who's shockwave hits nothing" } else { "$who's shockwave cripples $n at $place" },
+        .Charging => "$who is charging a shockwave at $place",
+        .Wall => "$who walls off $place",
+        .Started | .Beacon(_) | .Ended => "",
+    }
+}
+
+priv fn Story.speak(mut s: Story, w: World) {
+    if w.phase is .Waiting { s.say(w, .None, "Two swarms, one arena", 1); return }
+    if w.phase is .Over {
+        s.say(w, w.winner, if w.winner is .Some(t) { "${t.name()} owns the arena" } else { "Nobody blinked" }, 1)
+        return
+    }
+    for e in w.events {
+        if e.tick + 1 != w.tick { continue }
+        let line = tell(e)
+        if line != "" { s.say(w, e.team, move line, 150); return }
+    }
+    if w.tick < s.until { return }
+    let hot: u64 = 0
+    for k in 1..s.heat.len() { if s.heat[k] > s.heat[hot] { hot = k } }
+    let place = place_name(hot)
+    let up = red_share(w) - s.was
+    if s.heat[hot] < 8.0 { s.say(w, .None, if w.tick < w.started + 600 { "Both swarms race for the sources" } else { "A lull: both sides regroup" }, 120) }
+    else if up > 0.012 { s.say(w, .Some(.Red), "RED is winning the fight at $place", 120) }
+    else if up < -0.012 { s.say(w, .Some(.Cyan), "CYAN is winning the fight at $place", 120) }
+    else { s.say(w, .None, "Deadlock at $place", 120) }
+}
+
+test "the story starts over with a new match" {
+    let w = World.new(1)
+    let s = Story {}
+    w.start()
+    for _ in 0..200 { w.step(); s.follow(w) }
+    assert s.past.len() == 3 && s.line != ""
+    let next = World.new(2)
+    next.step()
+    s.follow(next)
+    assert s.past.len() == 0 && s.line == "Two swarms, one arena"
+}

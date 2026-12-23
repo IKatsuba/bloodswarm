@@ -1,0 +1,65 @@
+/// A match as text: the seed, then one line an order with the tick it was given at.
+namespace bloodswarm
+
+/// The start, an order, or a line of chat.
+pub enum Act { Start, Order(Command), Line { voice: Voice, text: str } }
+
+pub struct Entry { tick: u64, team: Team, act: Act }
+
+pub struct Replay { seed: u64, entries: Vec<Entry>, next: u64 = 0 }
+
+pub fn World.save(w: World) -> str {
+    let out = "bloodswarm 4 seed ${w.seed}\n"
+    for line in w.log {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn tenth(s: str) -> f32 fails { Malformed, std.Overflow } { std.num.parse_i64(s)?.to_f32() / 10.0 }
+
+pub fn Replay.parse(text: str) -> Replay fails { Malformed, std.Overflow } {
+    let lines = text.lines()
+    if lines.len() == 0 || !lines[0].starts_with("bloodswarm 4 seed ") { fail Malformed { at: 0 } }
+    let r = Replay { seed: std.num.parse_u64(lines[0].split(" ")[3])?, entries: [] }
+    for n in 1..lines.len() {
+        let f = lines[n].split(" ")
+        if f.len() < 2 { fail Malformed { at: n } }
+        let tick = std.num.parse_u64(f[0])?
+        if f[1] == "start" { r.entries.push(Entry { tick, team: .Red, act: .Start }); continue }
+        let team: Team = if f[1] == "red" { .Red } else { .Cyan }
+        let want: u64 = if f.len() < 3 { fail Malformed { at: n } } else if f[2] == "beacon" { 8 } else if f[2] == "wall" { 7 } else if f[2] == "shockwave" { 5 } else { 4 }
+        if f.len() < want { fail Malformed { at: n } }
+        if f[2] == "says" || f[2] == "note" {
+            let voice: Voice = if f[2] == "note" { .Note } else { .Say }
+            r.entries.push(Entry { tick, team, act: .Line { voice, text: std.text.join(f.slice(3, f.len()), " ") } })
+            continue
+        }
+        let command: Command = if f[2] == "beacon" {
+            let mode: Mode = if f[6] == "push" { .Push } else if f[6] == "vortex" { .Vortex } else { .Pull }
+            .Beacon { slot: std.num.parse_u64(f[3])?, x: tenth(f[4])?, y: tenth(f[5])?, mode, radius: tenth(f[7])? }
+        } else if f[2] == "wall" {
+            .Wall { x1: tenth(f[3])?, y1: tenth(f[4])?, x2: tenth(f[5])?, y2: tenth(f[6])? }
+        } else if f[2] == "shockwave" {
+            .Shockwave { x: tenth(f[3])?, y: tenth(f[4])? }
+        } else {
+            .Taunt(std.text.join(f.slice(3, f.len()), " "))
+        }
+        r.entries.push(Entry { tick, team, act: .Order(command) })
+    }
+    r
+}
+
+/// Gives the orders due at the world's tick; call it before every step.
+pub fn Replay.play(mut r: Replay, mut w: World) {
+    while r.next < r.entries.len() && r.entries[r.next].tick <= w.tick {
+        let team = r.entries[r.next].team
+        match r.entries[r.next].act.clone() {
+            .Start => w.start(),
+            .Order(command) => { let _ = w.command(team, move command) },
+            .Line { voice, text } => w.hear(team, voice, text),
+        }
+        r.next += 1
+    }
+}

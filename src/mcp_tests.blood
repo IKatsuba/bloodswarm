@@ -1,0 +1,161 @@
+namespace bloodswarm
+
+priv fn mcp_arena() -> Arena { Arena { world: World.new(1), red: Link {}, cyan: Link {} } }
+
+priv fn rpc(mut a: Arena, method: str, params: str) -> str {
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}"
+    mcp_handle(mut a, .Cyan, request, 123).body
+}
+
+test "MCP initialization negotiates a version and tracks only the connecting client" {
+    let a = mcp_arena()
+    for v in ["2025-03-26", "2025-06-18", "2025-11-25", "future"] {
+        let reply = rpc(mut a, "initialize", "{\"protocolVersion\":\"$v\",\"clientInfo\":{\"name\":\"agent\"}}")
+        let result = std.json.Cursor.new(reply).field("result")?
+        let expected = if v == "future" { "2025-11-25" } else { v.clone() }
+        assert result.field("protocolVersion")?.as_str()? == expected
+        assert result.field("capabilities")?.field("tools")?.kind()? is .Object
+        assert result.field("serverInfo")?.field("name")?.as_str()? == "bloodswarm"
+        assert result.field("instructions")?.as_str()?.contains("observe")
+    }
+    assert a.cyan.client == "agent" && a.red.client == "" && !a.cyan.seen
+}
+
+test "MCP notifications are silent and ping preserves raw ids" {
+    let a = mcp_arena()
+    for method in ["notifications/initialized", "unknown", "tools/call"] {
+        let r = mcp_handle(mut a, .Red, "{\"jsonrpc\":\"2.0\",\"method\":\"$method\"}", 1)
+        assert r.status == 202 && r.body.is_empty()
+    }
+    for id in ["0", "-22", "999999999999999999999999999", r#""a\"b""#, r#""\u0061""#] {
+        let r = mcp_handle(mut a, .Red, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"ping\"}", 1)
+        assert r.body == "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+    }
+    assert !a.red.seen
+}
+
+test "MCP rejects malformed JSON, envelopes, methods and params" {
+    let a = mcp_arena()
+    for body in ["", "{", "{} {}", "[NaN]", "[1,]", "null!"] {
+        let r = mcp_handle(mut a, .Red, body, 1)
+        assert r.status == 400 && r.body.contains("-32700")
+    }
+    for body in ["[]", "{}", r#"{"jsonrpc":"1.0","method":"ping"}"#, r#"{"jsonrpc":"2.0","method":"ping","id":1.5}"#, r#"{"jsonrpc":"2.0","method":"ping","id":true}"#] {
+        assert mcp_handle(mut a, .Red, body, 1).body.contains("-32600")
+    }
+    assert rpc(mut a, "other", "{}").contains("-32601")
+    assert rpc(mut a, "initialize", "{}").contains("-32602")
+    assert rpc(mut a, "ping", "null").contains("-32602")
+    assert rpc(mut a, "tools/call", "{}").contains("-32602")
+    assert rpc(mut a, "tools/call", r#"{"name":"other"}"#).contains("-32602")
+}
+
+test "MCP advertises six schemas without joining" {
+    let a = mcp_arena()
+    let reply = rpc(mut a, "tools/list", "{}")
+    let tools = std.json.Cursor.new(reply).field("result")?.field("tools")?
+    let names = ["observe", "terrain", "beacon", "wall", "shockwave", "taunt"]
+    for i in 0..names.len() {
+        let item = tools.index(i)?
+        assert item.field("name")?.as_str()? == names[i]
+        assert item.field("inputSchema")?.field("properties")?.kind()? is .Object
+    }
+    assert !a.cyan.seen
+}
+
+test "MCP terrain draws the whole map" {
+    let a = mcp_arena()
+    let reply = rpc(mut a, "tools/call", r#"{"name":"terrain"}"#)
+    let text = std.json.Cursor.new(reply).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+    let rows = text.lines()
+    assert rows.len() == 25
+    for r in rows { assert r.len() == 40 }
+    assert text.contains("#") && text.contains("O") && text.contains("R") && text.contains("C")
+}
+
+test "MCP observe and orders encode exactly one text item with matching error flag" {
+    let a = mcp_arena()
+    let reply = rpc(mut a, "tools/call", r#"{"name":"observe"}"#)
+    let text = std.json.Cursor.new(reply).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+    a.world.start()
+    assert std.json.Cursor.new(text).field("you")?.as_str()? == Team.Cyan.name()
+    for params in [
+        r#"{"name":"beacon","arguments":{"slot":1.0,"mode":"pull","x":4,"y":1.5}}"#,
+        r#"{"name":"wall","arguments":{"x1":1,"y1":3,"x2":10,"y2":3.5}}"#,
+        r#"{"name":"shockwave","arguments":{"x":2e1,"y":1}}"#,
+        r#"{"name":"taunt","arguments":{"text":"hello \"you\"!"}}"#,
+    ] {
+        let body = rpc(mut a, "tools/call", params)
+        let result = std.json.Cursor.new(body).field("result")?
+        let items = result.field("content")?
+        let item = items.index(0)?
+        assert item.field("type")?.as_str()? == "text"
+        let verdict = std.json.decode<Verdict>(item.field("text")?.as_str()?)?
+        assert result.field("isError")?.as_bool()? == !verdict.ok
+        assert (try items.index(1)).is_err()
+    }
+    // The look before the start is not counted.
+    assert a.cyan.calls == 4 && a.cyan.last_reply_ns == 123 && !a.red.seen
+}
+
+test "MCP parses beacon modes and defaults" {
+    for mode in ["push", "pull", "vortex"] {
+        let raw = "{\"mode\":\"$mode\",\"slot\":3,\"x\":1.25,\"y\":2}"
+        let cmd = command_for("beacon", std.json.Cursor.new(raw))?
+        let .Beacon { slot, mode: got, radius, x, y } = cmd else { assert false; return }
+        assert slot == 3 && got.name() == mode && radius == 14.0 && x == 1.25 && y == 2.0
+    }
+}
+
+test "MCP invalid arguments name the field without crashing" {
+    let a = mcp_arena()
+    for (name, args, key) in [
+        ("observe", "[]", "arguments"),
+        ("observe", r#"{"oops":2}"#, "oops"),
+        ("shockwave", r#"{"x":1,"x":2,"y":3}"#, "x"),
+        ("shockwave", r#"{"x":1e9999,"y":2}"#, "x"),
+        ("shockwave", r#"{"x":0,"y":-1e100}"#, "y"),
+        ("shockwave", r#"{"x":"NaN"}"#, "x"),
+        ("wall", r#"{"x1":0,"y1":0,"x2":4}"#, "y2"),
+        ("beacon", r#"{"slot":1.5}"#, "slot"),
+        ("beacon", r#"{"slot":4}"#, "slot"),
+        ("beacon", r#"{"slot":2,"mode":"bad"}"#, "mode"),
+        ("beacon", r#"{"slot":1,"mode":"push","radius":null}"#, "radius"),
+        ("taunt", r#"{"text":42}"#, "text"),
+    ] {
+        let body = rpc(mut a, "tools/call", "{\"name\":\"$name\",\"arguments\":$args}")
+        let result = std.json.Cursor.new(body).field("result")?
+        assert result.field("isError")?.as_bool()?
+        assert result.field("content")?.index(0)?.field("text")?.as_str()?.contains(key)
+    }
+}
+
+test "MCP origins require exact loopback hosts" {
+    for origin in ["http://localhost", "https://127.0.0.1:8000", "http://[::1]:90"] { assert local_origin(origin) }
+    for origin in ["null", "", "http://localhost.evil", "http://localhost:80@evil", "http://127.0.0.1:65536", "file://localhost"] {
+        assert !local_origin(origin)
+    }
+}
+
+priv fn route_statuses(arena: Mutex<Arena>) -> Vec<u16> {
+    provide { McpExchange(arena) } {
+        let body = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"observe"}}"#
+        [
+            http.call_exchange(http.TestReq.get("/mcp/red")).status,
+            http.call_exchange(http.TestReq.delete("/mcp/cyan")).status,
+            http.call_exchange(http.TestReq.put("/mcp/red")).status,
+            http.call_exchange(http.TestReq.post("/mcp/green")).status,
+            http.call_exchange(http.TestReq.post("/mcp/cyan").header("oRiGin", "https://evil.test").body_json(body)).status,
+            http.call_exchange(http.TestReq.post("/mcp/cyan").header("Origin", "http://localhost").header("Origin", "http://evil.test").body_json(body)).status,
+            http.call_exchange(http.TestReq.post("/mcp/red").header("Origin", "http://localhost:9000").body_json(body)).status,
+        ]
+    }
+}
+
+test "MCP HTTP routing and origin checks run before joining a team" {
+    let arena = Mutex.new(mcp_arena())
+    let statuses = route_statuses(arena)
+    let a = Mutex.into_inner(move arena)
+    assert statuses == [405, 405, 404, 404, 403, 403, 200]
+    assert a.red.seen && !a.cyan.seen
+}

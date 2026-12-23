@@ -1,0 +1,54 @@
+/// What the server threads and the screen share: the world and how each fighter is doing.
+namespace bloodswarm
+
+pub struct Link {
+    /// The fighter has called a tool at least once.
+    seen: bool = false
+    calls: u64 = 0
+    /// Smoothed time between a reply leaving and the next call arriving.
+    think_ms: u64 = 0
+    last_reply_ns: u64 = 0
+    /// `clientInfo.name` from `initialize`.
+    client: str = ""
+}
+
+pub struct Arena {
+    world: World
+    red: Link = Link {}
+    cyan: Link = Link {}
+    /// What `scout` found.
+    cursor_models: Vec<str> = []
+}
+
+/// Notes a tool call from `team` arriving at `now_ns`.
+pub fn Arena.call_in(mut a: Arena, team: Team, now_ns: u64) {
+    if !(a.world.phase is .Live) {
+        // Asking whether it has begun says nothing about how an agent thinks.
+        if team is .Red { a.red.seen = true } else { a.cyan.seen = true }
+        return
+    }
+    if team is .Red { a.red.arrived(now_ns) } else { a.cyan.arrived(now_ns) }
+}
+
+/// Notes the reply to it leaving.
+pub fn Arena.call_out(mut a: Arena, team: Team, now_ns: u64) {
+    if team is .Red { a.red.last_reply_ns = now_ns } else { a.cyan.last_reply_ns = now_ns }
+}
+
+priv fn Link.arrived(mut l: Link, now_ns: u64) {
+    if l.last_reply_ns != 0 && now_ns > l.last_reply_ns {
+        let ms = (now_ns - l.last_reply_ns) / 1_000_000
+        l.think_ms = if l.think_ms == 0 { ms } else { (l.think_ms * 3 + ms) / 4 }
+    }
+    l.seen = true
+    l.calls += 1
+}
+
+test "thinking time is the gap between a reply and the next call" {
+    let l = Link {}
+    l.arrived(5_000_000)
+    assert l.think_ms == 0 && l.calls == 1
+    l.last_reply_ns = 10_000_000
+    l.arrived(2_010_000_000)
+    assert l.think_ms == 2000 && l.seen
+}

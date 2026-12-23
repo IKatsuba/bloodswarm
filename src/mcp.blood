@@ -1,0 +1,244 @@
+namespace bloodswarm
+
+// A scoped fork can borrow a channel but cannot capture a linear listener by move.
+pub fn mcp_bind(port: u16) -> (std.sync.Channel<http.BoundServer>, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, drain_ms: 50, max_conns: 64, config: http.Config { max_body: 65536 } })?
+    let pending = std.sync.Channel.new<http.BoundServer>(1)
+    match pending.send(move server) {
+        .Ok(_) => (),
+        .Err(e) => match e {
+            .Closed { item } => item.close(),
+            .Full { item } => item.close(),
+        },
+    }
+    pending.close()
+    (pending, handle)
+}
+
+pub fn mcp_run(pending: std.sync.Channel<http.BoundServer>, arena: Mutex<Arena>)
+    -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { McpExchange(arena), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let ok: Option<bool> = try { let server = pending.recv()?; server.run()?; true }
+        ok ?? false
+    }
+}
+
+priv layer McpExchange(arena: Mutex<Arena>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp/red", 1)?
+        b.add(.Post, "/mcp/cyan", 2)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let method = req.head.method
+        if !(method is .Post) && !(method is .Get) && !(method is .Delete) { return .Reply(http.Response.status(404)) }
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        if !allowed_origin(req) { return .Reply(http.Response.status(403)) }
+        let team: Team = if meta.route_id == 1 { .Red } else { .Cyan }
+        let reply = arena.with { mut a => mcp_handle(mut a, team, req.body_bytes(), meta.start_ns) }
+        .Reply(http.Response { status: reply.status, content_type: "application/json", headers: "", body: .Text(reply.body) })
+    }
+}
+
+priv struct McpReply { status: u16, body: str }
+
+pub fn mcp_close(move pending: std.sync.Channel<http.BoundServer>, move handle: http.ServerHandle) needs { std.sys.Net } {
+    pending.close_drain { move listener => listener.close() }
+    handle.release()
+}
+
+priv fn allowed_origin(req: http.Request) -> bool {
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let raw = req.rx.view_of()
+    let headers = std.text.from_utf8_slice(raw[start..start + span.len.to_u64()]) ?? "Origin:"
+    let seen = false
+    for line in headers.lines() {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() || !line[0..colon].eq_ignore_ascii_case("origin") { continue }
+        if seen || !local_origin(line[colon + 1..line.len()].trim()) { return false }
+        seen = true
+    }
+    true
+}
+
+priv fn local_origin(origin: str) -> bool {
+    for scheme in ["http://", "https://"] {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let base = "$scheme$host"
+            if origin.eq_ignore_ascii_case(base) { return true }
+            if origin.len() <= base.len() + 1 || origin.byte(base.len()) != ':' { continue }
+            if !origin[0..base.len()].eq_ignore_ascii_case(base) { continue }
+            let port = origin[base.len() + 1..origin.len()]
+            for c in port.chars() { if c < '0' || c > '9' { return false } }
+            return (std.num.parse_u64(port) ?? 65536) <= 65535
+        }
+    }
+    false
+}
+
+priv const TOOLS: str = """
+    {"tools":[
+      {"name":"observe","description":"Read phase, energy, cooldowns, sources, threats and the 8×5 grid of mine/enemy particle counts. Each grid cell covers 20×20 units; -- is solid ridge.",
+       "inputSchema":{"type":"object",
+         "properties":{},
+         "required":[],"additionalProperties":false}},
+      {"name":"terrain","description":"The ground of this match as 25 rows of 40 letters, 4×4 units each: # ridge, . open, O the core, 1-4 the wells, R the red base, C the cyan base. It never changes; one look is enough.",
+       "inputSchema":{"type":"object",
+         "properties":{},
+         "required":[],"additionalProperties":false}},
+      {"name":"beacon","description":"Move one of your 3 beacons to steer your swarm on the 160×100 map, origin top left. Pull attracts, push repels, vortex spins. A point in a ridge moves to the nearest open one. Each slot has a 1.5s cooldown.",
+       "inputSchema":{"type":"object",
+         "properties":{"slot":{"type":"integer","minimum":1,"maximum":3},"x":{"type":"number"},"y":{"type":"number"},"mode":{"type":"string","enum":["pull","push","vortex"]},"radius":{"type":"number","minimum":4,"maximum":40,"default":14}},
+         "required":["slot","x","y","mode"],"additionalProperties":false}},
+      {"name":"wall","description":"Block enemies along a line, best in a gap between ridges, for 8s. 4 to 70 units long; costs 10 energy plus 0.4 a unit.",
+       "inputSchema":{"type":"object",
+         "properties":{"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"}},
+         "required":["x1","y1","x2","y2"],"additionalProperties":false}},
+      {"name":"shockwave","description":"Hit a cluster of enemies. Charges visibly for 1.5s, hits enemies within 20 units, costs 50 energy (you regain 5 a second) and has a 10s cooldown.",
+       "inputSchema":{"type":"object",
+         "properties":{"x":{"type":"number"},"y":{"type":"number"}},
+         "required":["x","y"],"additionalProperties":false}},
+      {"name":"taunt","description":"Send a message to the opposing fighter, at most 160 characters.",
+       "inputSchema":{"type":"object",
+         "properties":{"text":{"type":"string"}},
+         "required":["text"],"additionalProperties":false}}]}
+    """
+
+priv fn rpc_error(id: str, code: i64, message: str) -> McpReply {
+    let status: u16 = if code == -32700 || code == -32600 { 400 } else { 200 }
+    McpReply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}" }
+}
+
+priv fn success(id: str, result: str) -> McpReply {
+    McpReply { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+}
+
+priv fn initialize(mut a: Arena, team: Team, id: str, params: std.json.Cursor) -> McpReply fails { std.json.Bad } {
+    let requested = params.field("protocolVersion")?.as_str()?
+    let client = one_line(params.field("clientInfo")?.field("name")?.as_str()?, 24)
+    if team is .Red { a.red.client = client } else { a.cyan.client = client }
+    let version = match requested {
+        "2025-03-26" => "2025-03-26",
+        "2025-06-18" => "2025-06-18",
+        _ => "2025-11-25",
+    }
+    let role = if team is .Red {
+        "You are RED, starting on the left."
+    } else {
+        "You are CYAN, starting on the right."
+    }
+    // Clients cut long instructions short; keep these under 2000 characters.
+    let instructions = std.text.join([
+        role,
+        "A realtime duel of two particle swarms on a 160x100 map, origin top left. Nothing pauses while you think: decide fast, keep turns short.",
+        "Call terrain once: ridges block particles and never move. Then observe; while phase is waiting, call it again. Once live, loop observe and orders until phase is over.",
+        "Your swarm follows the nearest of your pull or vortex beacons and finds its own way round ridges; two pulls split it. A small radius packs it denser.",
+        "Where one side is 1.4 times denser it converts the other's particles: concentrate, hit thin places, avoid thick ones. The gap widens by itself, so act early.",
+        "Holding a source (clearly more particles inside its circle) keeps making you new ones: the core in the middle and four wells round it.",
+        "A wall stops only the enemy and does most in a gap between ridges. A shockwave throws enemies out and leaves them at quarter strength for 2.5s; dodge theirs by moving your beacon.",
+        "You win with over 85% of all particles, or with the most after 180 seconds. Taunt now and then: people are watching.",
+    ], " ")
+    success(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodswarm\",\"version\":\"0.1.0\"},\"instructions\":${std.json.encode(instructions)}}")
+}
+
+priv fn mcp_handle(mut a: Arena, team: Team, body: [u8], now_ns: u64) -> McpReply {
+    let stream = std.json.Cursor.new(body)
+    let parse_error = rpc_error("null", -32700, "Parse error")
+    stream.skip_value() catch { std.json.Bad { .. } => return parse_error }
+    let req = std.json.Cursor.new(body)
+    if !stream.at_end() { return parse_error }
+    let invalid = rpc_error("null", -32600, "Invalid Request")
+    if (req.str_or("jsonrpc", "") ?? "") != "2.0" { return invalid }
+    let method = req.str_or("method", "") ?? ""
+    if method.is_empty() { return invalid }
+    let .Some(tag) = req.get_field("id") ?? .None else { return McpReply { status: 202, body: "" } }
+    let id = try { std.text.from_utf8_slice(tag.raw()?)? } catch { std.Malformed { .. } => return invalid, std.json.Bad { .. } => return invalid }
+    let kind = tag.kind() ?? .Null
+    if !(kind is .Str) && (!(kind is .Number) || id.contains(".") || id.contains("e") || id.contains("E")) { return invalid }
+    let bad = rpc_error(id, -32602, "Invalid params")
+    let params = req.field("params") ?? std.json.Cursor.new("{}")
+    if !((params.kind() ?? .Null) is .Object) { return bad }
+    match method {
+        "initialize" => initialize(mut a, team, id, params) ?? bad,
+        "ping" => success(id, "{}"),
+        "tools/list" => success(id, TOOLS),
+        "tools/call" => {
+            a.call_in(team, now_ns)
+            let reply = tool_call(mut a, team, id, params) ?? bad
+            a.call_out(team, now_ns)
+            reply
+        },
+        _ => rpc_error(id, -32601, "Method not found"),
+    }
+}
+
+priv fn tool_result(id: str, text: str, error: bool) -> McpReply {
+    success(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$error}")
+}
+
+priv struct BadArgument { message: str }
+
+priv fn number(args: std.json.Cursor, key: str) -> f64 fails { BadArgument } {
+    let value = args.f64_or(key, 1e100) ?? 1e100
+    if !(value >= -1000000.0 && value <= 1000000.0) {
+        fail BadArgument { message: "$key must be a finite map number within ±1000000" }
+    }
+    value
+}
+
+priv fn command_for(name: str, args: std.json.Cursor) -> Command fails { BadArgument } {
+    match name {
+        "beacon" => {
+            let slot = number(args, "slot")?
+            if slot != 1.0 && slot != 2.0 && slot != 3.0 { fail BadArgument { message: "slot must be 1, 2 or 3" } }
+            let mode: Mode = match args.str_or("mode", "") ?? "" {
+                "pull" => .Pull,
+                "push" => .Push,
+                "vortex" => .Vortex,
+                _ => fail BadArgument { message: "mode must be pull, push or vortex" },
+            }
+            let radius = if (args.get_field("radius") ?? .None).is_some() { number(args, "radius")? } else { 14.0 }
+            .Beacon { slot: slot.to_u64(), mode, radius: radius.to_f32(), x: number(args, "x")?.to_f32(), y: number(args, "y")?.to_f32() }
+        },
+        "wall" => .Wall {
+            x1: number(args, "x1")?.to_f32(), y1: number(args, "y1")?.to_f32(),
+            x2: number(args, "x2")?.to_f32(), y2: number(args, "y2")?.to_f32(),
+        },
+        "shockwave" => .Shockwave { x: number(args, "x")?.to_f32(), y: number(args, "y")?.to_f32() },
+        "taunt" => {
+            let text = args.str_or("text", "") ?? ""
+            if text.is_empty() { fail BadArgument { message: "text must be a nonempty string" } }
+            .Taunt(text)
+        },
+        _ => fail BadArgument { message: "Unknown tool name" },
+    }
+}
+
+priv fn tool_call(mut a: Arena, team: Team, id: str, params: std.json.Cursor) -> McpReply fails { std.json.Bad } {
+    let name = params.field("name")?.as_str()?
+    if name != "observe" && name != "terrain" && name != "beacon" && name != "wall" && name != "shockwave" && name != "taunt" {
+        return rpc_error(id, -32602, "Unknown tool name")
+    }
+    let args = params.field("arguments") ?? std.json.Cursor.new("{}")
+    if !(args.kind()? is .Object) { return tool_result(id, "arguments must be an object", true) }
+    let allowed: Vec<str> = match name {
+        "beacon" => ["slot", "x", "y", "mode", "radius"],
+        "wall" => ["x1", "y1", "x2", "y2"],
+        "shockwave" => ["x", "y"],
+        "taunt" => ["text"],
+        _ => [],
+    }
+    let fields = std.json.Cursor.new(args.raw()?)
+    let seen: Set<str> = Set.new()
+    while fields.next_field()? is .Some(field) {
+        let raw = std.text.from_utf8_slice(field.key_raw) ?? ""
+        let key = std.json.Cursor.new("\"$raw\"").as_str()?
+        if !allowed.contains(key) { return tool_result(id, "Unknown argument: $key", true) }
+        if !seen.insert(key.clone()) { return tool_result(id, "Duplicate argument: $key", true) }
+    }
+    if name == "terrain" { return tool_result(id, std.text.join(a.world.sketch(), "\n"), false) }
+    if name == "observe" { return tool_result(id, std.json.encode(a.world.observe(team)), false) }
+    let cmd = command_for(name, args) catch { BadArgument { message } => return tool_result(id, message, true) }
+    let verdict = a.world.command(team, move cmd)
+    tool_result(id, std.json.encode(verdict), !verdict.ok)
+}

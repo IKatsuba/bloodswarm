@@ -1,0 +1,67 @@
+/// Display type: letters five pixels high, drawn as light so that they glow.
+namespace bloodswarm
+
+pub const TYPE_H: u64 = 5
+
+/// A letter's rows, top first, `#` for lit.
+priv fn glyph(c: u32) -> str {
+    match c {
+        'A' => ".##./#..#/####/#..#/#..#",
+        'B' => "###./#..#/###./#..#/###.",
+        'C' => ".###/#.../#.../#.../.###",
+        'D' => "###./#..#/#..#/#..#/###.",
+        'E' => "####/#.../###./#.../####",
+        'I' => "#/#/#/#/#",
+        'L' => "#.../#.../#.../#.../####",
+        'M' => "#...#/##.##/#.#.#/#...#/#...#",
+        'N' => "#..#/##.#/#.##/#..#/#..#",
+        'O' => ".##./#..#/#..#/#..#/.##.",
+        'R' => "###./#..#/###./#.#./#..#",
+        'S' => ".###/#.../.##./...#/###.",
+        'T' => "###/.#./.#./.#./.#.",
+        'W' => "#...#/#...#/#.#.#/#.#.#/.#.#.",
+        'Y' => "#.#/#.#/.#./.#./.#.",
+        '0' => ".##./#..#/#..#/#..#/.##.",
+        '1' => ".#/##/.#/.#/.#",
+        '2' => "###./...#/.##./#.../####",
+        '3' => "###./...#/.##./...#/###.",
+        '4' => "#..#/#..#/####/...#/...#",
+        '5' => "####/#.../###./...#/###.",
+        '6' => ".##./#.../###./#..#/.##.",
+        '7' => "####/...#/..#./.#../.#..",
+        '8' => ".##./#..#/.##./#..#/.##.",
+        '9' => ".##./#..#/.###/...#/.##.",
+        ':' => "./#/./#/.",
+        _ => "../../../../..",
+    }
+}
+
+/// How many pixels wide `text` is at scale 1.
+pub fn type_width(text: str) -> u64 {
+    let w: u64 = 0
+    for c in text.chars() { w += (glyph(c).find("/") ?? 0) + 1 }
+    if w == 0 { 0 } else { w - 1 }
+}
+
+/// The lit pixels of `text`, as x and y at scale 1.
+pub fn type_dots(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let left: u64 = 0
+    for c in text.chars() {
+        let rows = glyph(c).split("/")
+        for y in 0..rows.len() {
+            for x in 0..rows[y].len() { if rows[y].byte(x) == '#' { out.push((left + x, y)) } }
+        }
+        left += rows[0].len() + 1
+    }
+    out
+}
+
+test "every letter fills its box" {
+    for c in "ABCDEILMNORSTWY0123456789: ".chars() {
+        let rows = glyph(c).split("/")
+        assert rows.len() == TYPE_H
+        for r in rows { assert r.len() == rows[0].len() }
+    }
+    assert type_width("RED") == 14 && type_width("") == 0
+}

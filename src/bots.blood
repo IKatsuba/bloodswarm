@@ -1,0 +1,72 @@
+/// Stand-in fighters, for a missing agent and for trying the balance without one.
+namespace bloodswarm
+
+pub struct Bot {
+    team: Team
+    rng: std.rand.Rng
+    next: u64 = 0
+}
+
+pub fn Bot.new(team: Team, seed: u64) -> Bot {
+    Bot { team, rng: std.rand.seeded(seed ^ (team.idx() + 1) * 0x9E37) }
+}
+
+/// Lets the bot play if its next thought is due. It thinks about as often as an agent.
+pub fn Bot.play(mut b: Bot, mut w: World) {
+    if !(w.phase is .Live) || w.tick < b.next { return }
+    b.next = w.tick + 90 + b.rng.below(150)
+    let o = w.observe(b.team)
+    // The enemy's thickest and thinnest crowds, by 20x20 cell.
+    let thick: u64 = 0
+    let thick_at: (f32, f32) = (80.0, 50.0)
+    let weakest: i64 = std.i64.MAX
+    let weak_at: (f32, f32) = (80.0, 50.0)
+    for y in 0..o.grid.len() {
+        let cells = o.grid[y].split(" ")
+        for x in 0..cells.len() {
+            if cells[x] == "--" { continue }
+            let pair = cells[x].split("/")
+            let mine = std.num.parse_u64(pair[0]) ?? 0
+            let foe = std.num.parse_u64(pair[1]) ?? 0
+            let at = (x.to_f32() * 20.0 + 10.0, y.to_f32() * 20.0 + 10.0)
+            if foe > thick { thick = foe; thick_at = at }
+            if foe > 60 && foe.to_i64() - mine.to_i64() < weakest { weakest = foe.to_i64() - mine.to_i64(); weak_at = at }
+        }
+    }
+    if o.energy >= 60 && thick > 350 && b.rng.below(3) == 0 {
+        let _ = w.command(b.team, .Shockwave { x: thick_at.0, y: thick_at.1 })
+    } else if o.energy >= 45 && b.rng.below(4) == 0 {
+        // Across the enemy's way from its crowd to the centre.
+        let mx = (thick_at.0 + 80.0) / 2.0
+        let _ = w.command(b.team, .Wall { x1: mx, y1: thick_at.1 - 16.0, x2: mx, y2: thick_at.1 + 16.0 })
+    }
+    let open: Vec<(f32, f32)> = []
+    for s in o.sources { if s.holder != "you" { open.push((s.x.to_f32(), s.y.to_f32())) } }
+    let slot = b.rng.below(2) + 1
+    let to = if open.len() > 0 && b.rng.below(3) != 0 { open[b.rng.below(open.len())] } else { weak_at }
+    let mode: Mode = if b.rng.below(5) == 0 { .Vortex } else { .Pull }
+    let _ = w.command(b.team, .Beacon { slot, x: to.0, y: to.1, mode, radius: 10.0 + b.rng.below(10).to_f32() })
+}
+
+/// A match between two bots.
+pub struct Stage { world: World, red: Bot, cyan: Bot }
+
+pub fn bot_stage(seed: u64) -> Stage {
+    let world = World.new(seed)
+    world.start()
+    Stage { world, red: Bot.new(.Red, seed), cyan: Bot.new(.Cyan, seed) }
+}
+
+pub fn Stage.step(mut s: Stage) {
+    s.red.play(mut s.world)
+    s.cyan.play(mut s.world)
+    s.world.step()
+}
+
+/// Plays a whole match between two bots.
+pub fn bot_match(seed: u64) -> World {
+    let s = bot_stage(seed)
+    while !(s.world.phase is .Over) { s.step() }
+    let Stage { world, .. } = move s
+    world
+}

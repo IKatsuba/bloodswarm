@@ -1,0 +1,282 @@
+/// The ground of a match: ridges grown from its seed, which never move, the same seen from both ends.
+namespace bloodswarm
+
+/// Nodes of the depth grid, one a unit, and cells of the routes, 2x2 units.
+priv const NW: u64 = 161
+priv const NH: u64 = 101
+pub const RW: u64 = 80
+pub const RH: u64 = 50
+/// The part of the map the ridges take.
+priv const COVER: f32 = 0.2
+/// Where red starts; cyan starts opposite.
+pub const HOME_X: f32 = 22.0
+pub const HOME_Y: f32 = 50.0
+
+pub struct Terrain {
+    /// About how far each node is from the edge of a ridge: positive inside one.
+    depth: Vec<f32>
+    /// Which route cells can be reached.
+    open: Vec<bool>
+}
+
+/// The random value of a lattice point, 0 to 1.
+priv fn speck(seed: u64, x: u64, y: u64) -> f32 {
+    (std.rand.splitmix_mix(seed ^ std.rand.splitmix_mix(x * 7919 + y * 104729 + 1)) % 4096).to_f32() / 4095.0
+}
+
+priv fn smooth(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// Value noise with features about `size` units wide.
+priv fn noise(seed: u64, x: f32, y: f32, size: f32) -> f32 {
+    let u = x / size
+    let v = y / size
+    let ix = u.to_u64()
+    let iy = v.to_u64()
+    let fx = smooth(u - ix.to_f32())
+    let fy = smooth(v - iy.to_f32())
+    let a = speck(seed, ix, iy) * (1.0 - fx) + speck(seed, ix + 1, iy) * fx
+    let b = speck(seed, ix, iy + 1) * (1.0 - fx) + speck(seed, ix + 1, iy + 1) * fx
+    a * (1.0 - fy) + b * fy
+}
+
+/// Bent and turned noise, so nothing lines up with its lattice.
+priv fn rough(seed: u64, x: f32, y: f32) -> f32 {
+    let u = x + 16.0 * noise(seed ^ 11, x, y, 23.0)
+    let v = y + 16.0 * noise(seed ^ 23, x, y, 23.0)
+    noise(seed, 0.8 * u + 0.6 * v, 200.0 + 0.8 * v - 0.6 * u, 17.0) + 0.35 * noise(seed ^ 77, 0.6 * u + 0.8 * v, 200.0 + 0.6 * v - 0.8 * u, 8.0)
+}
+
+/// How little `(x, y)` should be built on: 1 at a place that must stay clear, 0 away from all.
+priv fn clearing(x: f32, y: f32, wider: f32, sources: Vec<Source>) -> f32 {
+    let most: f32 = 0.0
+    for s in sources { most = std.num.max(most, near(x, y, s.x, s.y, s.radius + 2.0 + wider)) }
+    most = std.num.max(most, near(x, y, HOME_X, HOME_Y, 18.0 + wider))
+    std.num.max(most, near(x, y, MAP_W - HOME_X, MAP_H - HOME_Y, 18.0 + wider))
+}
+
+priv fn near(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    let d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt()
+    std.num.clamp((r + 4.0 - d) / 4.0, 0.0, 1.0)
+}
+
+/// Grows the ground for a match with these sources.
+pub fn Terrain.grow(seed: u64, sources: Vec<Source>) -> Terrain {
+    for tries in 0..40 {
+        let t = Terrain.attempt(std.rand.splitmix_mix(seed + tries * 1_000_003), sources)
+        // Every source and both bases must be in reach of each other.
+        let ok = t.is_open(MAP_W - HOME_X, MAP_H - HOME_Y)
+        for s in sources { ok = ok && t.is_open(s.x, s.y) }
+        if ok { return t }
+    }
+    let flat = Terrain { depth: [], open: [] }
+    for _ in 0..NW * NH { flat.depth.push(-10.0) }
+    for _ in 0..RW * RH { flat.open.push(true) }
+    flat
+}
+
+priv fn Terrain.attempt(seed: u64, sources: Vec<Source>) -> Terrain {
+    let h: Vec<f32> = Vec.with_capacity(NW * NH)
+    for j in 0..NH {
+        for i in 0..NW {
+            let x = i.to_f32()
+            let y = j.to_f32()
+            // The second half is the first, turned round.
+            let k = j * NW + i
+            if k > NW * NH / 2 { h.push(h[NW * NH - 1 - k]); continue }
+            // Adding the opposite point leaves no seam between them.
+            let n = rough(seed, x, y) + rough(seed, MAP_W - x, MAP_H - y)
+            // The clearings' edges wander too.
+            let dx = 12.0 * (noise(seed ^ 5, x, y, 11.0) - 0.5)
+            let dy = 12.0 * (noise(seed ^ 6, x, y, 11.0) - 0.5)
+            h.push(n - 3.0 * std.num.max(clearing(x, y, 0.0, sources), 0.6 * clearing(x + dx, y + dy, 5.0, sources)))
+        }
+    }
+    let sorted = h.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let level = sorted[((1.0 - COVER) * (NW * NH).to_f32()).to_u64()]
+    let t = Terrain { depth: [], open: [] }
+    // Pockets nobody can walk into become part of the ridge, and that can close others.
+    for _ in 0..4 {
+        t.depth = rounded(h, level)
+        t.open.clear()
+        for y in 0..RH { for x in 0..RW { t.open.push(t.depth_at(x.to_f32() * 2.0 + 1.0, y.to_f32() * 2.0 + 1.0) < 0.3) } }
+        let reach = t.route(HOME_X, HOME_Y)
+        let whole = true
+        for k in 0..RW * RH {
+            if !t.open[k] || reach[k] < FAR { continue }
+            whole = false
+            t.open[k] = false
+            for j in 0..3 { for i in 0..3 { h[(k / RW * 2 + j) * NW + k % RW * 2 + i] = level + 1.0 } }
+        }
+        if whole { break }
+    }
+    t
+}
+
+/// Distances to where `h` crosses `level`, positive above it, smoothed so ridges come out round.
+priv fn rounded(h: [f32], level: f32) -> Vec<f32> {
+    let into: Vec<f32> = []
+    let out: Vec<f32> = []
+    for v in h {
+        into.push(if v > level { 99.0 } else { 0.0 })
+        out.push(if v > level { 0.0 } else { 99.0 })
+    }
+    spread(mut into)
+    spread(mut out)
+    let d: Vec<f32> = []
+    for k in 0..NW * NH { d.push(std.num.clamp(into[k] - out[k], -10.0, 10.0)) }
+    for _ in 0..4 {
+        let was = d.clone()
+        for j in 0..NH {
+            for i in 0..NW {
+                let k = j * NW + i
+                let l = if i > 0 { k - 1 } else { k }
+                let r = if i + 1 < NW { k + 1 } else { k }
+                let u = if j > 0 { k - NW } else { k }
+                let b = if j + 1 < NH { k + NW } else { k }
+                d[k] = 0.2 * (was[k] + was[l] + was[r] + was[u] + was[b])
+            }
+        }
+    }
+    // Rounding errors must not favour a side.
+    for k in 0..NW * NH / 2 { d[NW * NH - 1 - k] = d[k] }
+    d
+}
+
+/// Turns zeros and far values into distances from the nearest zero.
+priv fn spread(mut d: Vec<f32>) {
+    for n in 0..NW * NH * 2 {
+        // Down and right, then back.
+        let first = n < NW * NH
+        let k = if first { n } else { NW * NH * 2 - 1 - n }
+        let i = k % NW
+        let j = k / NW
+        let best = d[k]
+        if first {
+            if i > 0 { best = std.num.min(best, d[k - 1] + 1.0) }
+            if j > 0 {
+                best = std.num.min(best, d[k - NW] + 1.0)
+                if i > 0 { best = std.num.min(best, d[k - NW - 1] + 1.4142) }
+                if i + 1 < NW { best = std.num.min(best, d[k - NW + 1] + 1.4142) }
+            }
+        } else {
+            if i + 1 < NW { best = std.num.min(best, d[k + 1] + 1.0) }
+            if j + 1 < NH {
+                best = std.num.min(best, d[k + NW] + 1.0)
+                if i > 0 { best = std.num.min(best, d[k + NW - 1] + 1.4142) }
+                if i + 1 < NW { best = std.num.min(best, d[k + NW + 1] + 1.4142) }
+            }
+        }
+        d[k] = best
+    }
+}
+
+/// How deep in a ridge a point is; negative in the open.
+pub fn Terrain.depth_at(t: Terrain, x: f32, y: f32) -> f32 {
+    let u = std.num.clamp(x, 0.0, MAP_W - 0.001)
+    let v = std.num.clamp(y, 0.0, MAP_H - 0.001)
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let fx = u - i.to_f32()
+    let fy = v - j.to_f32()
+    let k = j * NW + i
+    (t.depth[k] * (1.0 - fx) + t.depth[k + 1] * fx) * (1.0 - fy) + (t.depth[k + NW] * (1.0 - fx) + t.depth[k + NW + 1] * fx) * fy
+}
+
+/// The direction further into the ridge, about one unit long.
+pub fn Terrain.uphill(t: Terrain, x: f32, y: f32) -> (f32, f32) {
+    let gx = t.depth_at(x + 0.7, y) - t.depth_at(x - 0.7, y)
+    let gy = t.depth_at(x, y + 0.7) - t.depth_at(x, y - 0.7)
+    let n = (gx * gx + gy * gy).sqrt() + 0.0001
+    (gx / n, gy / n)
+}
+
+priv fn Terrain.is_open(t: Terrain, x: f32, y: f32) -> bool { t.open[route_cell(x, y)] }
+
+/// The point itself, or the middle of the nearest open cell when it is in a ridge.
+pub fn Terrain.settle(t: Terrain, x: f32, y: f32) -> (f32, f32) {
+    if t.is_open(x, y) && t.depth_at(x, y) < -0.5 { return (x, y) }
+    let best = (HOME_X, HOME_Y)
+    let least: f32 = FAR
+    for k in 0..RW * RH {
+        let cx = (k % RW).to_f32() * 2.0 + 1.0
+        let cy = (k / RW).to_f32() * 2.0 + 1.0
+        let d = (cx - x) * (cx - x) + (cy - y) * (cy - y)
+        if t.open[k] && d < least && t.depth_at(cx, cy) < -0.5 { least = d; best = (cx, cy) }
+    }
+    best
+}
+
+pub const FAR: f32 = 100000.0
+
+/// How far every cell is from (x, y), going round the ridges.
+pub fn Terrain.route(t: Terrain, x: f32, y: f32) -> Vec<f32> {
+    let d: Vec<f32> = Vec.with_capacity(RW * RH)
+    for _ in 0..RW * RH { d.push(FAR) }
+    d[route_cell(x, y)] = 0.0
+    // Sweeps from both corners until nothing gets nearer.
+    for _ in 0..60 {
+        let moved = false
+        for k in 0..RW * RH { if relax(t.open, mut d, k) { moved = true } }
+        for k in 0..RW * RH { if relax(t.open, mut d, RW * RH - 1 - k) { moved = true } }
+        if !moved { break }
+    }
+    d
+}
+
+@inline
+pub fn route_cell(x: f32, y: f32) -> u64 {
+    std.num.min((y * 0.5).to_u64(), RH - 1) * RW + std.num.min((x * 0.5).to_u64(), RW - 1)
+}
+
+priv fn relax(open: [bool], mut d: Vec<f32>, k: u64) -> bool {
+    if !open[k] { return false }
+    let x = k % RW
+    let y = k / RW
+    let best = d[k]
+    let l = x > 0
+    let r = x + 1 < RW
+    if l { best = std.num.min(best, d[k - 1] + 2.0) }
+    if r { best = std.num.min(best, d[k + 1] + 2.0) }
+    if y > 0 {
+        best = std.num.min(best, d[k - RW] + 2.0)
+        if l { best = std.num.min(best, d[k - RW - 1] + 2.8284) }
+        if r { best = std.num.min(best, d[k - RW + 1] + 2.8284) }
+    }
+    if y + 1 < RH {
+        best = std.num.min(best, d[k + RW] + 2.0)
+        if l { best = std.num.min(best, d[k + RW - 1] + 2.8284) }
+        if r { best = std.num.min(best, d[k + RW + 1] + 2.8284) }
+    }
+    let nearer = best < d[k] - 0.001
+    if nearer { d[k] = best }
+    nearer
+}
+
+test "every ground is fair, connected and its own" {
+    let covers: Vec<u64> = []
+    for seed in 0..12 {
+        let w = World.new(seed)
+        let shut: u64 = 0
+        for k in 0..RW * RH {
+            assert w.ground.open[k] == w.ground.open[RW * RH - 1 - k]
+            if !w.ground.open[k] { shut += 1 }
+        }
+        // Neither the bare fallback nor a maze.
+        assert shut > 400 && shut < 1400
+        covers.push(shut)
+        let d = w.ground.route(HOME_X, HOME_Y)
+        for s in w.sources { assert d[route_cell(s.x, s.y)] < 400.0 }
+    }
+    assert covers[0] != covers[1] || covers[1] != covers[2]
+}
+
+test "any point settles in the open" {
+    let w = World.new(4)
+    for y in 0..=10 {
+        for x in 0..=16 {
+            let (sx, sy) = w.ground.settle(x.to_f32() * 10.0, y.to_f32() * 10.0)
+            assert w.ground.depth_at(sx, sy) < 0.0
+        }
+    }
+}

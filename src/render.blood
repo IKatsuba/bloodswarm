@@ -1,0 +1,750 @@
+/// The screen as light. Everything that shines is drawn on one canvas, two pixels a cell, then blooms;
+/// the words go on top.
+namespace bloodswarm
+
+/// How much of the last frame's light stays.
+priv const FADE: f32 = 0.78
+priv const STEPS: u64 = 64
+priv const ARC: u64 = 128
+/// Pixels a side of a bloom block.
+priv const BLOCK: u64 = 4
+
+@derive(Copy)
+pub struct Rgb { r: f32, g: f32, b: f32 }
+
+priv const RED_INK: Rgb = Rgb { r: 255.0, g: 66.0, b: 54.0 }
+priv const CYAN_INK: Rgb = Rgb { r: 40.0, g: 208.0, b: 255.0 }
+priv const WHITE_INK: Rgb = Rgb { r: 246.0, g: 246.0, b: 250.0 }
+priv const GREY_INK: Rgb = Rgb { r: 128.0, g: 130.0, b: 144.0 }
+/// `PLACES` as the map has them.
+priv const SIGNS: [str; 5] = ["CORE", "WELL 1", "WELL 3", "WELL 4", "WELL 2"]
+priv const DIM_INK: Rgb = Rgb { r: 70.0, g: 72.0, b: 84.0 }
+priv const NIGHT: Rgb = Rgb { r: 7.0, g: 7.0, b: 10.0 }
+
+priv fn ink(t: Team) -> Rgb { if t is .Red { RED_INK } else { CYAN_INK } }
+
+pub struct Painter {
+    /// The canvas, in pixels.
+    cols: u64 = 0
+    rows: u64 = 0
+    px: Vec<Rgb> = []
+    /// Cell rows above and below the map.
+    head: u64 = 0
+    foot: u64 = 0
+    /// The map on it, in pixels.
+    w: u64 = 0
+    h: u64 = 0
+    left: u64 = 0
+    top: u64 = 0
+    scale: f32 = 1.0
+    frame: u64 = 0
+    red: Vec<f32> = []
+    cyan: Vec<f32> = []
+    spark: Vec<f32> = []
+    /// How high the liquid stands, and how much of it is cyan.
+    height: Vec<f32> = []
+    rough: Vec<f32> = []
+    share: Vec<f32> = []
+    /// The ground with nobody on it, and the seed it grew from.
+    ground: Vec<Rgb> = []
+    seed: u64 = 0
+    bloom: Vec<Rgb> = []
+    story: Story = Story {}
+    red_ramp: Vec<Rgb>
+    cyan_ramp: Vec<Rgb>
+    /// Unit vectors round the circle.
+    arc: Vec<(f32, f32)>
+    lane_a: Vec<u64> = []
+    lane_b: Vec<u64> = []
+}
+
+/// What the readouts need besides the world.
+pub struct Readout {
+    fps: u64
+    /// How each fighter is doing.
+    red: str
+    cyan: str
+    /// Who they are.
+    names: (str, str)
+    replay: bool = false
+    /// The lobby is up, over a match nobody has to follow.
+    lobby: bool = false
+    chat: bool = true
+    /// Messages the chat is scrolled up by.
+    back: u64 = 0
+}
+
+priv fn ramp(stops: [Rgb]) -> Vec<Rgb> {
+    let out: Vec<Rgb> = []
+    let last = stops.len() - 1
+    for i in 0..STEPS {
+        let t = i.to_f32() / (STEPS - 1).to_f32() * last.to_f32()
+        let k = std.num.min(t.to_u64(), last - 1)
+        out.push(mix(stops[k], stops[k + 1], t - k.to_f32()))
+    }
+    out
+}
+
+@inline
+priv fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+@inline
+priv fn add(a: Rgb, b: Rgb, t: f32) -> Rgb { Rgb { r: a.r + b.r * t, g: a.g + b.g * t, b: a.b + b.b * t } }
+
+/// 0 below `a`, 1 above `b`, and smooth between.
+@inline
+priv fn step_up(a: f32, b: f32, x: f32) -> f32 { smooth(std.num.clamp((x - a) / (b - a), 0.0, 1.0)) }
+
+pub fn Painter.new() -> Painter {
+    let arc: Vec<(f32, f32)> = []
+    let c: f32 = 1.0
+    let s: f32 = 0.0
+    for _ in 0..ARC {
+        arc.push((c, s))
+        // A turn of 2*pi/128.
+        let next = c * 0.9987954562 - s * 0.0490676743
+        s = s * 0.9987954562 + c * 0.0490676743
+        c = next
+    }
+    Painter {
+        arc,
+        red_ramp: ramp([Rgb { r: 46.0, g: 2.0, b: 22.0 }, Rgb { r: 128.0, g: 4.0, b: 40.0 }, Rgb { r: 214.0, g: 14.0, b: 44.0 }, Rgb { r: 255.0, g: 58.0, b: 36.0 }, Rgb { r: 255.0, g: 118.0, b: 48.0 }, Rgb { r: 255.0, g: 196.0, b: 120.0 }]),
+        cyan_ramp: ramp([Rgb { r: 8.0, g: 8.0, b: 62.0 }, Rgb { r: 12.0, g: 30.0, b: 140.0 }, Rgb { r: 0.0, g: 88.0, b: 220.0 }, Rgb { r: 0.0, g: 160.0, b: 255.0 }, Rgb { r: 40.0, g: 220.0, b: 255.0 }, Rgb { r: 168.0, g: 255.0, b: 250.0 }]),
+    }
+}
+
+/// Fits the map into `room` columns of a `cols` by `rows` terminal; false when that is too small to
+/// show anything.
+priv fn Painter.fit(mut p: Painter, cols: u64, rows: u64, room: u64, world: World, bare: bool) -> bool {
+    if room < 40 || rows < 14 { return false }
+    let tall = rows >= 34 && cols >= 100
+    p.head = if bare { 0 } else if tall { 5 } else { 2 }
+    p.foot = if bare { 0 } else if tall { 3 } else { 1 }
+    let high = (rows - p.head - p.foot) * 2
+    // The lobby's backdrop fills the screen and may lose its edges.
+    let across = room.to_f32() / MAP_W
+    let down = high.to_f32() / MAP_H
+    let scale = if bare { std.num.max(across, down) } else { std.num.min(across, down) }
+    let w = std.num.min((MAP_W * scale + 0.01).to_u64(), room)
+    let h = std.num.min((MAP_H * scale + 0.01).to_u64(), high) & ~1
+    p.left = (room - w) / 2
+    p.top = p.head * 2 + (high - h) / 4 * 2
+    if cols != p.cols || rows * 2 != p.rows {
+        p.cols = cols
+        p.rows = rows * 2
+        p.px.clear()
+        for _ in 0..p.cols * p.rows { p.px.push(NIGHT) }
+        p.lane_a.clear()
+        p.lane_b.clear()
+        for _ in 0..cols {
+            p.lane_a.push(terminal.pack_cell_a(0x2580, terminal.ATTR_NONE, 1))
+            p.lane_b.push(0)
+        }
+    }
+    if w != p.w || h != p.h || world.seed != p.seed {
+        p.seed = world.seed
+        p.w = w
+        p.h = h
+        p.scale = scale
+        p.red = zeros(w * h)
+        p.cyan = zeros(w * h)
+        p.spark = zeros(w * h)
+        p.height = zeros(w * h)
+        p.rough = zeros(w * h)
+        p.share = zeros(w * h)
+        p.ground.clear()
+        for y in 0..h {
+            for x in 0..w { p.ground.push(ground(world.ground, (x.to_f32() + 0.5) / scale, (y.to_f32() + 0.5) / scale, scale)) }
+        }
+        for j in 0..10 {
+            for i in 0..16 {
+                let x = i.to_f32() * 10.0 + 5.0
+                let y = j.to_f32() * 10.0 + 5.0
+                if world.ground.depth_at(x, y) < -1.0 { p.ground[p.pixel(x, y)] = Rgb { r: 50.0, g: 52.0, b: 64.0 } }
+            }
+        }
+    }
+    true
+}
+
+/// A dark floor with a measuring grid, and ridges of black glass drawn like a map: a lit rim, then a
+/// line for every few units of depth.
+priv fn ground(t: Terrain, x: f32, y: f32, scale: f32) -> Rgb {
+    let d = t.depth_at(x, y)
+    // The map has no frame; it sinks into the night.
+    let edge = step_up(0.0, 7.0, std.num.min(std.num.min(x, MAP_W - x), std.num.min(y, MAP_H - y)) + 0.8)
+    if d <= 0.0 {
+        let near = std.num.min(-d / 6.0, 1.0)
+        let floor = mix(Rgb { r: 3.0, g: 3.0, b: 5.0 }, Rgb { r: 11.0, g: 11.0, b: 16.0 }, near)
+        return mix(NIGHT, floor, edge)
+    }
+    let (ux, uy) = t.uphill(x, y)
+    // Lit from the top left.
+    let lit = 0.5 + 0.35 * (ux + uy)
+    let glass = mix(Rgb { r: 14.0, g: 15.0, b: 20.0 }, Rgb { r: 34.0, g: 36.0, b: 47.0 }, lit)
+    let rim = 1.0 - std.num.min((d - 0.5).abs() * std.num.min(scale, 1.0) / 0.9, 1.0)
+    let deep = d / 3.0
+    let off = (deep - (deep + 0.5).to_u64().to_f32()).abs() * 3.0
+    let line = if deep < 0.5 { 0.0 } else { (1.0 - std.num.min(off / 0.55, 1.0)) * 0.5 }
+    mix(NIGHT, mix(glass, mix(Rgb { r: 58.0, g: 61.0, b: 76.0 }, Rgb { r: 168.0, g: 172.0, b: 190.0 }, lit * lit), std.num.max(rim, line * 0.75)), edge)
+}
+
+/// Lights the sparks of the last tick's defections; call it after every `World.step`.
+pub fn Painter.sparks(mut p: Painter, w: World) {
+    p.story.follow(w)
+    if p.w == 0 || w.seed != p.seed { return }
+    for i in w.flips {
+        let k = p.pixel(w.x[i], w.y[i])
+        p.spark[k] = std.num.min(p.spark[k] + 0.5, 1.0)
+    }
+}
+
+/// The map's pixel under a point of it.
+@inline
+priv fn Painter.pixel(p: Painter, x: f32, y: f32) -> u64 {
+    std.num.min((y * p.scale).to_u64(), p.h - 1) * p.w + std.num.min((x * p.scale).to_u64(), p.w - 1)
+}
+
+priv fn Painter.expose(mut p: Painter, w: World) {
+    for i in 0..p.red.len() {
+        p.red[i] *= FADE
+        p.cyan[i] *= FADE
+        p.spark[i] *= 0.84
+    }
+    // The same crowd is as bright on a big screen as on a small one.
+    let gain = 0.04 * std.num.max(p.scale * p.scale, 0.3)
+    for i in 0..w.x.len() {
+        let k = p.pixel(w.x[i], w.y[i])
+        let light = if w.weak[i] > 0 && (p.frame + i) % 4 != 0 { gain * 0.3 } else { gain }
+        if w.side[i] == 0 { p.red[k] += light } else { p.cyan[k] += light }
+    }
+}
+
+/// A pixel's light with some of its neighbours', which turns dots into a liquid.
+@inline
+priv fn glow(v: [f32], w: u64, h: u64, x: u64, y: u64) -> f32 {
+    let k = y * w + x
+    let l = if x == 0 { k } else { k - 1 }
+    let r = if x + 1 == w { k } else { k + 1 }
+    let u = if y == 0 { 0 } else { w }
+    let d = if y + 1 == h { 0 } else { w }
+    v[k] * 0.24 + (v[l] + v[r] + v[k - u] + v[k + d]) * 0.12 + (v[l - u] + v[r - u] + v[l + d] + v[r + d]) * 0.07
+}
+
+/// The swarms as two liquids that do not mix, glossy and lit from the top left.
+priv fn Painter.develop(mut p: Painter) {
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let k = y * p.w + x
+            let r = glow(p.red, p.w, p.h, x, y)
+            let c = glow(p.cyan, p.w, p.h, x, y)
+            let sum = r + c
+            p.rough[k] = sum / (sum + 0.45)
+            p.share[k] = if sum < 0.001 { 0.5 } else { c / sum }
+        }
+    }
+    // The surface is smoother than what is in it.
+    for y in 0..p.h { for x in 0..p.w { p.height[y * p.w + x] = glow(p.rough, p.w, p.h, x, y) } }
+    let top = (STEPS - 1).to_f32()
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let k = y * p.w + x
+            let high = p.height[k]
+            let at = (p.top + y) * p.cols + p.left + x
+            let under = p.ground[k]
+            if high < 0.03 { p.px[at] = under; continue }
+            let gx = p.height[if x + 1 == p.w { k } else { k + 1 }] - p.height[if x == 0 { k } else { k - 1 }]
+            let gy = p.height[if y + 1 == p.h { k } else { k + p.w }] - p.height[if y == 0 { k } else { k - p.w }]
+            let slope = (gx + gy) * 1.1
+            let share = p.share[k]
+            let side = step_up(0.3, 0.7, share)
+            let level = std.num.min(((high * 0.5 + p.rough[k] * 0.5) * top * 1.05).to_u64(), STEPS - 1)
+            let body = mix(p.red_ramp[level], p.cyan_ramp[level], side)
+            let c = mix(under, body, step_up(0.03, 0.22, high))
+            let shade = std.num.clamp(1.0 + slope * 1.3, 0.55, 1.5)
+            c = Rgb { r: c.r * shade, g: c.g * shade, b: c.b * shade }
+            let shine = std.num.max(slope - 0.2, 0.0) * 1.5
+            c = add(c, WHITE_INK, std.num.min(shine, 0.5))
+            // Where the two meet, a white-hot seam.
+            let seam = 4.0 * share * (1.0 - share)
+            c = add(c, Rgb { r: 255.0, g: 226.0, b: 214.0 }, seam * seam * seam * high * 0.5 + p.spark[k] * 0.35)
+            p.px[at] = c
+        }
+    }
+}
+
+/// Lights a point of the map, spread over the four pixels round it.
+priv fn Painter.dot(mut p: Painter, x: f32, y: f32, c: Rgb, a: f32) {
+    let u = x * p.scale - 0.5
+    let v = y * p.scale - 0.5
+    if u < 0.0 || v < 0.0 { return }
+    let i = u.to_u64()
+    let j = v.to_u64()
+    if i + 1 >= p.w || j + 1 >= p.h { return }
+    let fx = u - i.to_f32()
+    let fy = v - j.to_f32()
+    let k = (p.top + j) * p.cols + p.left + i
+    p.px[k] = mix(p.px[k], c, a * (1.0 - fx) * (1.0 - fy))
+    p.px[k + 1] = mix(p.px[k + 1], c, a * fx * (1.0 - fy))
+    p.px[k + p.cols] = mix(p.px[k + p.cols], c, a * (1.0 - fx) * fy)
+    p.px[k + p.cols + 1] = mix(p.px[k + p.cols + 1], c, a * fx * fy)
+}
+
+/// A circle `wide` pixels thick, `a` strong, over a disc `fill` strong; left of `part` of its width in
+/// `c`, the rest in `d`.
+priv fn Painter.ring(mut p: Painter, x: f32, y: f32, r: f32, c: Rgb, d: Rgb, part: f32, a: f32, wide: f32 = 1.0, fill: f32 = 0.0) {
+    let cx = x * p.scale - 0.5
+    let cy = y * p.scale - 0.5
+    let rr = r * p.scale
+    let reach = rr + wide + 1.0
+    let x0 = std.num.max(cx - reach, 0.0).to_u64()
+    let y0 = std.num.max(cy - reach, 0.0).to_u64()
+    let x1 = std.num.min(std.num.max(cx + reach + 1.0, 0.0).to_u64(), p.w)
+    let y1 = std.num.min(std.num.max(cy + reach + 1.0, 0.0).to_u64(), p.h)
+    for j in y0..y1 {
+        let dy = j.to_f32() - cy
+        for i in x0..x1 {
+            let dx = i.to_f32() - cx
+            let far = (dx * dx + dy * dy).sqrt()
+            let edge = std.num.clamp(wide * 0.5 + 0.5 - (far - rr).abs(), 0.0, 1.0) * a
+            let t = if far < rr { std.num.max(edge, fill) } else { edge }
+            if t <= 0.0 { continue }
+            let k = (p.top + j) * p.cols + p.left + i
+            p.px[k] = mix(p.px[k], if dx < (part * 2.0 - 1.0) * rr { c } else { d }, t)
+        }
+    }
+}
+
+/// A circle of dashes `gap` steps long, turned by `turn`.
+priv fn Painter.dashes(mut p: Painter, x: f32, y: f32, r: f32, c: Rgb, a: f32, gap: u64, turn: u64) {
+    for i in 0..ARC {
+        if ((i + turn) / gap) % 2 == 1 { continue }
+        let (ux, uy) = p.arc[i]
+        p.dot(x + ux * r, y + uy * r, c, a)
+    }
+}
+
+/// A wall, where there is a way to close.
+priv fn Painter.line(mut p: Painter, t: Terrain, l: Wall, c: Rgb, a: f32) {
+    let dx = l.x2 - l.x1
+    let dy = l.y2 - l.y1
+    let n = (std.num.max(dx.abs(), dy.abs()) * p.scale).to_u64() + 1
+    for i in 0..=n {
+        let part = i.to_f32() / n.to_f32()
+        let x = l.x1 + dx * part
+        let y = l.y1 + dy * part
+        if t.depth_at(x, y) < 0.0 { p.dot(x, y, c, a) }
+    }
+}
+
+priv fn Painter.signs(mut p: Painter, w: World) {
+    for s in w.sources {
+        // The ring is split the way the crowd inside it is.
+        let all = s.red + s.cyan
+        let part = if all < 10 { if s.holder is .Some(t) { if t is .Red { 1.0 } else { 0.0 } } else { 0.5 } } else { s.red.to_f32() / all.to_f32() }
+        let idle = all < 10 && s.holder is .None
+        let beat = if s.holder is .Some(_) { (w.tick % 90).to_f32() / 90.0 } else { 0.0 }
+        p.ring(s.x, s.y, s.radius, if idle { GREY_INK } else { RED_INK }, if idle { GREY_INK } else { CYAN_INK }, part, if idle { 0.7 } else { 0.95 })
+        // A held source gives.
+        if s.holder is .Some(t) { p.ring(s.x, s.y, s.radius * beat, ink(t), ink(t), 1.0, 0.35 * (1.0 - beat)) }
+    }
+    for t in [Team.Red, Team.Cyan] {
+        let side = if t is .Red { w.red.beacons } else { w.cyan.beacons }
+        for b in side { if b.on { p.beacon(b, ink(t), w.tick - b.born) } }
+    }
+    for l in w.walls {
+        let left = l.until - w.tick
+        let beat: f32 = if left < 90 && left / 6 % 2 == 0 { 0.3 } else { 1.0 }
+        p.line(w.ground, l, mix(ink(l.team), WHITE_INK, 0.55), beat)
+        p.line(w.ground, l, mix(ink(l.team), WHITE_INK, 0.55), beat)
+    }
+    for b in w.blasts {
+        let c = ink(b.team)
+        if w.tick <= b.at {
+            let t = 1.0 - (b.at - w.tick).to_f32() / SHOCK_CHARGE.to_f32()
+            p.dashes(b.x, b.y, SHOCK_RADIUS, c, 0.4 + 0.5 * t, 4, p.frame / 3)
+            p.ring(b.x, b.y, SHOCK_RADIUS * (1.0 - t), WHITE_INK, WHITE_INK, 1.0, 0.25 + 0.7 * t)
+        } else {
+            let t = (w.tick - b.at).to_f32() / BURST_TICKS.to_f32()
+            let gone = 1.0 - t
+            p.ring(b.x, b.y, SHOCK_RADIUS * (0.3 + t * 0.9), mix(WHITE_INK, c, t), mix(WHITE_INK, c, t), 1.0, gone, 1.0 + 4.0 * gone, gone * gone * 0.6)
+        }
+    }
+}
+
+/// Pulls draw in, pushes spread out and vortexes turn.
+priv fn Painter.beacon(mut p: Painter, b: Beacon, c: Rgb, age: u64) {
+    let beat = (age % 60).to_f32() / 60.0
+    let pale = mix(c, WHITE_INK, 0.35)
+    match b.mode {
+        .Pull => p.ring(b.x, b.y, b.radius * (1.0 - beat), pale, pale, 1.0, 0.4 * beat),
+        .Push => p.ring(b.x, b.y, b.radius * beat, pale, pale, 1.0, 0.45 * (1.0 - beat)),
+        .Vortex => p.dashes(b.x, b.y, b.radius * 0.6, pale, 0.6, 16, p.frame),
+    }
+    if age < 30 { p.ring(b.x, b.y, b.radius, pale, pale, 1.0, 0.9 - age.to_f32() / 34.0) }
+    // Cross hairs.
+    let u = 1.0 / p.scale
+    p.dot(b.x, b.y, WHITE_INK, 1.0)
+    for k in 2..4 {
+        let d = k.to_f32() * u
+        p.dot(b.x - d, b.y, WHITE_INK, 0.7)
+        p.dot(b.x + d, b.y, WHITE_INK, 0.7)
+        p.dot(b.x, b.y - d, WHITE_INK, 0.7)
+        p.dot(b.x, b.y + d, WHITE_INK, 0.7)
+    }
+}
+
+/// Fades part of the canvas towards the night, to `keep` of its light.
+priv fn Painter.dim(mut p: Painter, x: u64, y: u64, w: u64, h: u64, keep: f32) {
+    for j in y..std.num.min(y + h, p.rows) {
+        for i in x..std.num.min(x + w, p.cols) { p.px[j * p.cols + i] = mix(NIGHT, p.px[j * p.cols + i], keep) }
+    }
+}
+
+/// Darkens the middle of the canvas, where the lobby is.
+priv fn Painter.spotlight(mut p: Painter) {
+    let cx = p.cols.to_f32() * 0.5
+    let cy = p.rows.to_f32() * 0.5
+    for y in 0..p.rows {
+        for x in 0..p.cols {
+            let u = (x.to_f32() - cx) / cx
+            let v = (y.to_f32() - cy) / cy
+            let k = y * p.cols + x
+            p.px[k] = mix(NIGHT, p.px[k], 0.14 + 0.5 * step_up(0.15, 1.0, u * u + v * v * 0.6))
+        }
+    }
+}
+
+/// Writes `text` in display type with its top left at a pixel, from `c` on the left to `d`.
+priv fn Painter.display(mut p: Painter, x: u64, y: u64, size: u64, text: str, c: Rgb, d: Rgb) {
+    let wide = std.num.max(type_width(text), 2)
+    for (u, v) in type_dots(text) {
+        let tone = mix(c, d, u.to_f32() / (wide - 1).to_f32())
+        for j in 0..size {
+            for i in 0..size {
+                let px = x + u * size + i
+                let py = y + v * size + j
+                if px < p.cols && py < p.rows { p.px[py * p.cols + px] = tone }
+            }
+        }
+    }
+}
+
+/// The balance: red from the left, cyan from the right, and a mark where either has won.
+priv fn Painter.balance(mut p: Painter, w: World, y: u64) {
+    let from: u64 = 2
+    let wide = p.cols - 4
+    let cut = red_share(w) * wide.to_f32()
+    for i in 0..wide {
+        let t = i.to_f32() / wide.to_f32()
+        let on = std.num.clamp(cut - i.to_f32(), 0.0, 1.0)
+        let c = mix(mix(Rgb { r: 255.0, g: 128.0, b: 60.0 }, CYAN_INK, t), mix(Rgb { r: 190.0, g: 10.0, b: 60.0 }, Rgb { r: 255.0, g: 110.0, b: 50.0 }, t), on)
+        // The seam between them is where to look.
+        let hot = std.num.max(1.0 - (i.to_f32() - cut).abs() / 3.0, 0.0)
+        p.px[y * p.cols + from + i] = mix(mix(mix(Rgb { r: 0.0, g: 200.0, b: 255.0 }, Rgb { r: 40.0, g: 60.0, b: 230.0 }, t), c, on), WHITE_INK, hot)
+    }
+    for k in [wide * 15 / 100, wide * 85 / 100] { p.px[(y - 1) * p.cols + from + k] = GREY_INK }
+}
+
+/// The whole match along `high` pixels from `y`: red's share from below, cyan's from above, and the
+/// time still to come.
+priv fn Painter.timeline(mut p: Painter, y: u64, high: u64) {
+    let wide = p.cols - 4
+    let past = p.story.past
+    for i in 0..wide {
+        let at = i.to_f32() / (wide - 1).to_f32() * 180.0
+        let k = at.to_u64()
+        let x = 2 + i
+        if k + 1 >= past.len() {
+            if i % 4 == 0 { p.px[(y + high / 2) * p.cols + x] = Rgb { r: 40.0, g: 41.0, b: 50.0 } }
+            continue
+        }
+        let f = at - k.to_f32()
+        let share = past[k] * (1.0 - f) + past[k + 1] * f
+        // 15% to 85% is all there is to see.
+        let cut = std.num.clamp((0.85 - share) / 0.7, 0.0, 1.0) * high.to_f32()
+        let newest = k + 2 >= past.len()
+        for j in 0..high {
+            let on = std.num.clamp(j.to_f32() + 1.0 - cut, 0.0, 1.0)
+            let c = mix(Rgb { r: 0.0, g: 92.0, b: 150.0 }, Rgb { r: 168.0, g: 22.0, b: 40.0 }, on)
+            p.px[(y + j) * p.cols + x] = if newest { mix(c, WHITE_INK, 0.6) } else { c }
+        }
+    }
+}
+
+/// Lets what is bright spill over its surroundings.
+priv fn Painter.shine(mut p: Painter) {
+    let bw = (p.cols + BLOCK - 1) / BLOCK
+    let bh = (p.rows + BLOCK - 1) / BLOCK
+    let none = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+    p.bloom.clear()
+    for _ in 0..bw * bh { p.bloom.push(none) }
+    let each = 1.0 / (BLOCK * BLOCK).to_f32()
+    for y in 0..p.rows {
+        for x in 0..p.cols {
+            let c = p.px[y * p.cols + x]
+            let most = std.num.max(c.r, std.num.max(c.g, c.b))
+            if most < 90.0 { continue }
+            let k = y / BLOCK * bw + x / BLOCK
+            p.bloom[k] = add(p.bloom[k], c, each * std.num.min((most - 90.0) / 120.0, 1.0))
+        }
+    }
+    for _ in 0..3 {
+        // Across, then down.
+        for y in 0..bh { p.soften(y * bw, 1, bw) }
+        for x in 0..bw { p.soften(x, bw, bh) }
+    }
+    let half = BLOCK.to_f32() * 0.5 - 0.5
+    for y in 0..p.rows {
+        let v = std.num.clamp((y.to_f32() - half) / BLOCK.to_f32(), 0.0, (bh - 1).to_f32())
+        let j = std.num.min(v.to_u64(), bh - 2)
+        let fy = v - j.to_f32()
+        for x in 0..p.cols {
+            let u = std.num.clamp((x.to_f32() - half) / BLOCK.to_f32(), 0.0, (bw - 1).to_f32())
+            let i = std.num.min(u.to_u64(), bw - 2)
+            let fx = u - i.to_f32()
+            let k = j * bw + i
+            let b = mix(mix(p.bloom[k], p.bloom[k + 1], fx), mix(p.bloom[k + bw], p.bloom[k + bw + 1], fx), fy)
+            let at = y * p.cols + x
+            p.px[at] = add(p.px[at], b, 0.42)
+        }
+    }
+}
+
+/// Blurs `n` bloom blocks, `by` apart, from `from`.
+priv fn Painter.soften(mut p: Painter, from: u64, by: u64, n: u64) {
+    let was = p.bloom[from]
+    for i in 0..n {
+        let k = from + i * by
+        let here = p.bloom[k]
+        let next = if i + 1 < n { p.bloom[k + by] } else { here }
+        p.bloom[k] = Rgb { r: (was.r + here.r * 2.0 + next.r) * 0.25, g: (was.g + here.g * 2.0 + next.g) * 0.25, b: (was.b + here.b * 2.0 + next.b) * 0.25 }
+        was = here
+    }
+}
+
+@inline
+priv fn byte(v: f32) -> u8 { std.num.clamp(v, 0.0, 255.0).to_u8() }
+
+priv fn solid(c: Rgb) -> terminal.Color { terminal.rgb(byte(c.r), byte(c.g), byte(c.b)) }
+
+@inline
+priv fn pack(c: Rgb) -> u64 {
+    // Tag 3 is 24-bit colour in the cell's word; see `terminal.pack_color`.
+    terminal.pack_color(solid(c)).to_u64()
+}
+
+/// Paints one frame of `w` into `g`.
+pub fn Painter.paint(mut p: Painter, mut g: terminal.Grid, w: World, r: Readout) {
+    let cols = g.cols
+    let rows = g.rows
+    p.frame += 1
+    let panel = if r.chat && !r.lobby { chat_width(cols) } else { 0 }
+    if !p.fit(cols, rows, cols - panel, w, r.lobby) {
+        terminal.clear_rect(mut g, terminal.rect(0, 0, cols, rows), terminal.default_style())
+        let _ = terminal.put_str_clipped(mut g, 0, 0, cols, "bloodswarm needs 40x14 or more", terminal.default_style())
+        return
+    }
+    for c in mut p.px { c = NIGHT }
+    p.expose(w)
+    p.develop()
+    if r.lobby { p.spotlight(); p.logo() } else {
+        p.signs(w)
+        p.figures(w)
+        if !(w.phase is .Live) { p.dim(p.left, p.top, p.w, p.h, 0.35); p.headline(w) }
+    }
+    p.shine()
+    for y in 0..rows {
+        for x in 0..cols { p.lane_b[x] = pack(p.px[y * 2 * cols + x]) | (pack(p.px[(y * 2 + 1) * cols + x]) << 32) }
+        let _ = terminal.put_lanes(mut g, y, 0, p.lane_a, p.lane_b)
+    }
+    if r.lobby { return }
+    if w.phase is .Live { p.labels(mut g, w) } else { p.captions(mut g, w, r) }
+    p.readouts(mut g, w, r)
+    if panel > 0 { p.chat(mut g, terminal.rect(cols - panel, p.head, panel, rows - p.head - p.foot), w, r.names, r.back) }
+}
+
+/// The figures round the map that glow: shares, clock, balance and timeline.
+priv fn Painter.figures(mut p: Painter, w: World) {
+    let share = (red_share(w) * 100.0 + 0.5).to_u64()
+    if p.head < 5 { p.balance(w, 3); return }
+    p.display(2, 2, 1, "$share", RED_INK, Rgb { r: 255.0, g: 132.0, b: 60.0 })
+    let right = "${100 - share}"
+    p.display(p.cols - 2 - type_width(right), 2, 1, right, Rgb { r: 40.0, g: 150.0, b: 255.0 }, CYAN_INK)
+    let time = clock(w)
+    let late = w.phase is .Live && w.ticks_left() < 20 * TPS && w.tick / 30 % 2 == 0
+    let tone = if late { RED_INK } else { WHITE_INK }
+    p.display((p.cols - type_width(time)) / 2, 2, 1, time, tone, tone)
+    p.balance(w, 9)
+    p.timeline(p.rows - 4, 4)
+}
+
+priv fn clock(w: World) -> str {
+    let secs = (w.ticks_left() + TPS - 1) / TPS
+    let ss = secs % 60
+    "${secs / 60}:${if ss < 10 { "0" } else { "" }}$ss"
+}
+
+/// The biggest size `text` fits `room` pixels at.
+priv fn size_for(text: str, room: u64) -> u64 { std.num.clamp(room / (type_width(text) + 4), 1, 4) }
+
+priv fn headline_text(w: World) -> str {
+    if w.phase is .Waiting { "STAND BY" } else if w.winner is .Some(t) { "${t.name()} WINS" } else { "DRAW" }
+}
+
+priv fn Painter.headline(mut p: Painter, w: World) {
+    let text = headline_text(w)
+    let size = size_for(text, p.w)
+    let x = p.left + (p.w - type_width(text) * size) / 2
+    let y = (p.top + p.h / 2 - TYPE_H * size) & ~1
+    let (c, d) = match w.winner {
+        .Some(.Red) => (Rgb { r: 236.0, g: 20.0, b: 60.0 }, Rgb { r: 255.0, g: 150.0, b: 60.0 }),
+        .Some(.Cyan) => (Rgb { r: 40.0, g: 90.0, b: 255.0 }, Rgb { r: 60.0, g: 240.0, b: 255.0 }),
+        .None => (WHITE_INK, WHITE_INK),
+    }
+    p.display(x, y, size, text, c, d)
+}
+
+/// The words under the headline.
+priv fn Painter.captions(p: Painter, mut g: terminal.Grid, w: World, r: Readout) {
+    let row = (p.top + p.h / 2) / 2 + 2
+    let mid = p.left + p.w / 2
+    if w.phase is .Waiting {
+        p.centred(mut g, mid, row, "RED  ${if r.red == "" { "ready" } else { r.red }}", RED_INK, true)
+        p.centred(mut g, mid, row + 1, "CYAN  ${if r.cyan == "" { "ready" } else { r.cyan }}", CYAN_INK, true)
+        p.centred(mut g, mid, row + 3, "space  start now     r  pick again", GREY_INK, false)
+        return
+    }
+    p.centred(mut g, mid, row, "${w.red.count} : ${w.cyan.count}", WHITE_INK, true)
+    if !r.replay { p.centred(mut g, mid, row + 2, "r  again     q  quit", GREY_INK, false) }
+}
+
+/// Where the lobby's columns go, under the logo, and the logo's size.
+pub fn lobby_place(cols: u64, rows: u64) -> (u64, u64) {
+    let size = std.num.min(size_for("BLOODSWARM", cols), if rows >= 40 { 3 } else if rows >= 28 { 2 } else { 1 })
+    let logo = (TYPE_H * size + 1) / 2
+    let y = (rows - std.num.min(rows, logo + 2 + LOBBY_ROWS)) / 2
+    (y + logo + 2, size)
+}
+
+priv fn Painter.logo(mut p: Painter) {
+    let (row, size) = lobby_place(p.cols, p.rows / 2)
+    let wide = type_width("BLOODSWARM") * size
+    if wide > p.cols { return }
+    let x = (p.cols - wide) / 2
+    let y = (row - 2 - (TYPE_H * size + 1) / 2) * 2
+    p.display(x, y, size, "BLOOD", Rgb { r: 220.0, g: 8.0, b: 56.0 }, Rgb { r: 255.0, g: 122.0, b: 48.0 })
+    p.display(x + (type_width("BLOOD") + 1) * size, y, size, "SWARM", Rgb { r: 34.0, g: 84.0, b: 255.0 }, Rgb { r: 56.0, g: 236.0, b: 255.0 })
+}
+
+/// Writes `text` over the canvas, in at most `room` columns. Returns the column after it.
+pub fn Painter.text(p: Painter, mut g: terminal.Grid, col: u64, row: u64, room: u64, text: str, c: Rgb, bold: bool = false, slant: bool = false) -> u64 {
+    if row * 2 + 1 >= p.rows { return col }
+    let attr = if bold { terminal.ATTR_BOLD } else if slant { terminal.ATTR_ITALIC } else { terminal.ATTR_NONE }
+    let x = col
+    let end = std.num.min(col + room, p.cols)
+    for ch in text.chars() {
+        let one = ""
+        std.text.push_scalar(mut one, ch)
+        let wide = if ch < 0x300 { 1 } else { std.text.str_width(one) }
+        if wide == 0 { continue }
+        if x + wide > end { break }
+        let under = mix(p.px[row * 2 * p.cols + x], p.px[(row * 2 + 1) * p.cols + x], 0.5)
+        // Enough shade behind the letters to read them over a bright swarm.
+        let style = terminal.style_full(solid(c), solid(mix(NIGHT, under, 0.28)), attr)
+        if wide == 1 { terminal.put_char(mut g, x, row, std.text.Char(ch), style) } else { let _ = terminal.put_str(mut g, x, row, one, style) }
+        x += wide
+    }
+    x
+}
+
+pub fn Painter.centred(p: Painter, mut g: terminal.Grid, mid: u64, row: u64, text: str, c: Rgb, bold: bool) {
+    let wide = std.text.str_width(text)
+    let _ = p.text(mut g, mid - std.num.min(mid, wide / 2), row, wide, text, c, bold)
+}
+
+/// Writes `text` centred on a point of the map.
+priv fn Painter.label(p: Painter, mut g: terminal.Grid, x: f32, y: f32, text: str, c: Rgb) {
+    let row = (p.top + (y * p.scale).to_u64()) / 2
+    if row >= (p.top + p.h) / 2 { return }
+    p.centred(mut g, p.left + (x * p.scale + 0.5).to_u64(), row, text, c, true)
+}
+
+/// Names what is on the map.
+priv fn Painter.labels(p: Painter, mut g: terminal.Grid, w: World) {
+    // On a small screen the names would cover the map.
+    if p.scale < 0.6 { return }
+    for k in 0..w.sources.len() {
+        let s = w.sources[k]
+        let c = if s.holder is .Some(t) { ink(t) } else { GREY_INK }
+        p.label(mut g, s.x, s.y + s.radius + 2.0, SIGNS[k], c)
+    }
+    if w.tick < w.started + 480 {
+        p.label(mut g, HOME_X, HOME_Y + 20.0, "RED", RED_INK)
+        p.label(mut g, MAP_W - HOME_X, HOME_Y + 20.0, "CYAN", CYAN_INK)
+    }
+    for b in w.blasts {
+        if w.tick > b.at { continue }
+        let left = (b.at - w.tick) * 10 / TPS
+        p.label(mut g, b.x, b.y - SHOCK_RADIUS - 2.0, "SHOCKWAVE ${left / 10}.${left % 10}", ink(b.team))
+    }
+}
+
+/// Ten steps of energy.
+priv fn Painter.energy(p: Painter, mut g: terminal.Grid, col: u64, row: u64, energy: f32, c: Rgb) {
+    let on = (energy / 10.0 + 0.5).to_u64()
+    for i in 0..10 { let _ = p.text(mut g, col + i, row, 1, "━", if i < on { c } else { Rgb { r: 44.0, g: 45.0, b: 56.0 } }) }
+}
+
+priv fn Painter.readouts(p: Painter, mut g: terminal.Grid, w: World, r: Readout) {
+    let cols = p.cols
+    let live = w.phase is .Live
+    let line = p.story.line
+    let tone = if p.story.team is .Some(t) { mix(ink(t), WHITE_INK, 0.25) } else { WHITE_INK }
+    let keys = "${if r.replay { "replay   " } else { "" }}${r.fps} fps   c feed   q quit"
+    if p.head < 5 {
+        let share = (red_share(w) * 100.0 + 0.5).to_u64()
+        let _ = p.text(mut g, 2, 0, 12, "RED $share%", RED_INK, true)
+        p.centred(mut g, cols / 2, 0, clock(w), WHITE_INK, true)
+        let right = "${100 - share}% CYAN"
+        let _ = p.text(mut g, cols - 2 - right.len(), 0, 12, right, CYAN_INK, true)
+        p.centred(mut g, cols / 2, p.rows / 2 - 1, line, tone, true)
+        return
+    }
+    let half = cols / 2 - 18
+    let at: u64 = 14
+    let _ = p.text(mut g, at, 1, 8, "RED", RED_INK, true)
+    let _ = p.text(mut g, at, 2, half, r.names.0, WHITE_INK)
+    p.energy(mut g, at, 3, w.red.energy, RED_INK)
+    let _ = p.text(mut g, at + 12, 3, half - 12, if live { r.red } else { "" }, GREY_INK)
+    let _ = p.text(mut g, cols - at - 4, 1, 8, "CYAN", CYAN_INK, true)
+    let name = std.num.min(std.text.str_width(r.names.1), half)
+    let _ = p.text(mut g, cols - at - name, 2, name, r.names.1, WHITE_INK)
+    p.energy(mut g, cols - at - 10, 3, w.cyan.energy, CYAN_INK)
+    let doing = if live { r.cyan.clone() } else { "" }
+    let wide = std.num.min(std.text.str_width(doing), half - 12)
+    let _ = p.text(mut g, cols - at - 12 - wide, 3, wide, doing, GREY_INK)
+    let row = p.rows / 2 - 3
+    p.centred(mut g, p.left + p.w / 2, row, line, tone, true)
+    let _ = p.text(mut g, cols - 2 - keys.len(), row, keys.len(), keys, DIM_INK)
+}
+
+test "a frame fits every size of terminal" {
+    let w = World.new(1)
+    w.start()
+    let p = Painter.new()
+    for _ in 0..3 { w.step(); p.sparks(w) }
+    let sizes: [(u64, u64); 6] = [(20, 5), (40, 14), (90, 24), (100, 34), (210, 58), (300, 40)]
+    for (cols, rows) in sizes {
+        let g = terminal.new_grid(cols, rows)
+        for lobby in [true, false] {
+            p.paint(mut g, w, Readout { fps: 60, red: "thinking", cyan: "thinking", names: ("bot", "bot"), lobby })
+        }
+        w.step()
+    }
+    w.phase = .Over
+    let g = terminal.new_grid(210, 58)
+    p.paint(mut g, w, Readout { fps: 60, red: "", cyan: "", names: ("", "") })
+}

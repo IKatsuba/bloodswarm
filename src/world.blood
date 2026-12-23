@@ -1,0 +1,719 @@
+/// The simulation. Pure: the seed and the order log decide every tick, so a log replays a match.
+namespace bloodswarm
+
+pub const MAX_PARTICLES: u64 = 10_000
+pub const START_EACH: u64 = 2_500
+pub const MATCH_TICKS: u64 = 180 * 60
+/// The combat grid: 32x20 cells of 5x5 units.
+priv const CW: u64 = 32
+priv const CH: u64 = 20
+/// The pressure grid: 80x50 cells of 2x2 units.
+priv const PW: u64 = 80
+priv const PH: u64 = 50
+
+priv const PULL: f32 = 0.034
+priv const DRAG: f32 = 0.94
+priv const PRESSURE: f32 = 0.0055
+priv const MAX_SPEED: f32 = 2.6
+priv const WIND: f32 = 0.02
+/// Outnumbered by this much in a cell, particles start changing sides.
+priv const EDGE: f32 = 1.4
+/// Chance a tick, per unit of the odds against it.
+priv const FLIP: f32 = 0.0012
+
+priv const BEACON_CD: u64 = 90
+priv const WALL_LIFE: u64 = 480
+priv const WALL_CD: u64 = 60
+priv const SHOCK_CD: u64 = 600
+pub const SHOCK_CHARGE: u64 = 90
+pub const SHOCK_RADIUS: f32 = 20.0
+priv const SHOCK_COST: f32 = 50.0
+/// How long a hit particle fights at quarter strength.
+priv const WEAK_TICKS: u8 = 150
+priv const ENERGY_PER_TICK: f32 = 0.0833
+/// Ticks between two births in a held source.
+priv const FEED_TICKS: u64 = 6
+/// How long a burst stays listed after it goes off, for the screen.
+pub const BURST_TICKS: u64 = 30
+priv const TAUNT_MAX: u64 = 160
+priv const CHAT_MAX: u64 = 600
+
+@derive(Copy, Eq)
+pub enum Phase { Waiting, Live, Over }
+
+@derive(Copy)
+pub struct Beacon { on: bool = false, x: f32 = 0.0, y: f32 = 0.0, mode: Mode = .Pull, radius: f32 = 14.0, born: u64 = 0, ready: u64 = 0 }
+
+@derive(Copy)
+pub struct Wall { team: Team, x1: f32, y1: f32, x2: f32, y2: f32, until: u64 }
+
+@derive(Copy)
+pub struct Blast { team: Team, x: f32, y: f32, at: u64 }
+
+/// The sources, by their place in `World.sources` (wells number clockwise), and then the two bases.
+pub const PLACES: [str; 7] = ["core", "well 1", "well 3", "well 4", "well 2", "red base", "cyan base"]
+
+/// A place as it reads in a sentence.
+pub fn place_name(k: u64) -> str { if k >= 1 && k <= 4 { PLACES[k].clone() } else { "the ${PLACES[k]}" } }
+
+@derive(Copy)
+pub struct Source { x: f32, y: f32, radius: f32, holder: Option<Team>, red: u64 = 0, cyan: u64 = 0 }
+
+/// Who a chat line speaks as: the agent to the watchers, the agent to its enemy, or the arena about it.
+@derive(Copy, Eq)
+pub enum Voice { Say, Taunt, Note }
+
+pub struct Chat { tick: u64, team: Team, voice: Voice, text: str }
+
+@derive(Copy)
+pub enum What { Started, Beacon(Mode), Wall, Charging, Burned(u64), Took(u64), Ended }
+
+/// Something that happened, and where.
+pub struct Event { tick: u64, team: Option<Team>, what: What, x: f32 = 0.0, y: f32 = 0.0, place: u64 = 0 }
+
+pub fn Event.text(e: Event) -> str {
+    let place = "near ${place_name(e.place)} at ${at(e.x, e.y)}"
+    match e.what {
+        .Started => "the fight is on",
+        .Beacon(m) => "${m.name()} beacon $place",
+        .Wall => "a wall $place",
+        .Charging => "a shockwave is charging $place",
+        .Burned(n) => "the shockwave hit $n particles $place",
+        .Took(k) => "took ${place_name(k)}",
+        .Ended => "won",
+    }
+}
+
+pub struct Side {
+    count: u64 = 0
+    energy: f32 = 50.0
+    beacons: [Beacon; 3] = [Beacon {}, Beacon {}, Beacon {}]
+    wall_ready: u64 = 0
+    shock_ready: u64 = 0
+    taunt: str = ""
+    /// Orders that took effect.
+    orders: u64 = 0
+}
+
+pub struct World {
+    seed: u64
+    tick: u64 = 0
+    started: u64 = 0
+    ended: u64 = 0
+    phase: Phase = .Waiting
+    winner: Option<Team> = .None
+    x: Vec<f32>
+    y: Vec<f32>
+    vx: Vec<f32>
+    vy: Vec<f32>
+    /// 0 red, 1 cyan.
+    side: Vec<u8>
+    weak: Vec<u8>
+    red: Side
+    cyan: Side
+    walls: Vec<Wall>
+    blasts: Vec<Blast>
+    sources: Vec<Source>
+    ground: Terrain
+    events: Vec<Event>
+    /// Particles that changed sides in the last tick.
+    flips: Vec<u64>
+    chat: Vec<Chat> = []
+    /// One line an order; see `World.replay`.
+    log: Vec<str>
+    rng: std.rand.Rng
+    /// Routes to each side's three beacons and then its start.
+    priv routes: Vec<Vec<f32>>
+    priv strength: Vec<f32>
+    priv press: Vec<f32>
+    priv blur: Vec<f32>
+    priv wind_x: Vec<f32>
+    priv wind_y: Vec<f32>
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+/// Five sources, the same seen from both ends: the core in the middle and the pairs a little
+/// elsewhere every match.
+priv fn place_sources(mut rng: std.rand.Rng) -> Vec<Source> {
+    let out: Vec<Source> = [Source { x: 80.0, y: 50.0, radius: 9.0, holder: .None }]
+    for at in [22.0f32, 78.0] {
+        let x = 52.0 + rng.unit().to_f32() * 16.0 - 8.0
+        let y: f32 = at + rng.unit().to_f32() * 12.0 - 6.0
+        out.push(Source { x, y, radius: 8.0, holder: .None })
+        out.push(Source { x: MAP_W - x, y: MAP_H - y, radius: 8.0, holder: .None })
+    }
+    out
+}
+
+pub fn World.new(seed: u64) -> World {
+    let rng = std.rand.seeded(seed)
+    let sources = place_sources(mut rng)
+    let ground = Terrain.grow(seed, sources)
+    let w = World {
+        seed, rng, sources, ground,
+        x: Vec.with_capacity(MAX_PARTICLES), y: Vec.with_capacity(MAX_PARTICLES),
+        vx: Vec.with_capacity(MAX_PARTICLES), vy: Vec.with_capacity(MAX_PARTICLES),
+        side: Vec.with_capacity(MAX_PARTICLES), weak: Vec.with_capacity(MAX_PARTICLES),
+        red: Side {}, cyan: Side {}, walls: [], blasts: [], events: [], flips: [], log: [],
+        routes: [],
+        strength: zeros(CW * CH * 2), press: zeros(PW * PH), blur: zeros(PW * PH),
+        wind_x: zeros(CW * CH), wind_y: zeros(CW * CH),
+    }
+    for x in [HOME_X, MAP_W - HOME_X] {
+        let home = w.ground.route(x, HOME_Y)
+        for _ in 0..4 { w.routes.push(home.clone()) }
+    }
+    for _ in 0..START_EACH {
+        let (dx, dy) = loop {
+            let a = w.rng.unit().to_f32() * 2.0 - 1.0
+            let b = w.rng.unit().to_f32() * 2.0 - 1.0
+            if a * a + b * b <= 1.0 { break (a * 17.0, b * 17.0) }
+        }
+        w.spawn(HOME_X + dx, HOME_Y + dy, .Red)
+        w.spawn(MAP_W - HOME_X - dx, MAP_H - HOME_Y - dy, .Cyan)
+    }
+    w
+}
+
+priv fn World.spawn(mut w: World, x: f32, y: f32, team: Team) {
+    w.x.push(x)
+    w.y.push(y)
+    w.vx.push(0.0)
+    w.vy.push(0.0)
+    w.side.push(team.idx().to_u8())
+    w.weak.push(0)
+    if team is .Red { w.red.count += 1 } else { w.cyan.count += 1 }
+}
+
+pub fn World.start(mut w: World) {
+    if w.phase is .Waiting {
+        w.phase = .Live
+        w.started = w.tick
+        w.log.push("${w.tick} start")
+        w.note(Event { tick: w.tick, team: .None, what: .Started })
+    }
+}
+
+pub fn World.ticks_left(w: World) -> u64 {
+    match w.phase {
+        .Waiting => MATCH_TICKS,
+        .Live | .Over => {
+            let gone = (if w.phase is .Over { w.ended } else { w.tick }) - w.started
+            if gone >= MATCH_TICKS { 0 } else { MATCH_TICKS - gone }
+        },
+    }
+}
+
+/// The source or the base nearest to a point, as an index into `PLACES`.
+pub fn World.place_at(w: World, x: f32, y: f32) -> u64 {
+    let best: u64 = 0
+    let least = FAR
+    for k in 0..7 {
+        let (px, py) = if k < 5 { (w.sources[k].x, w.sources[k].y) } else if k == 5 { (HOME_X, HOME_Y) } else { (MAP_W - HOME_X, MAP_H - HOME_Y) }
+        let d = (px - x) * (px - x) + (py - y) * (py - y)
+        if d < least { least = d; best = k }
+    }
+    best
+}
+
+priv fn World.note(mut w: World, move e: Event) {
+    e.place = w.place_at(e.x, e.y)
+    if w.events.len() >= 5 { let _ = try w.events.remove(0) }
+    w.events.push(e)
+}
+
+/// One tick of `1 / TPS` seconds.
+pub fn World.step(mut w: World) {
+    w.flips.clear()
+    if w.phase is .Over { w.drift() } else {
+        if w.phase is .Live {
+            w.red.energy = std.num.min(w.red.energy + ENERGY_PER_TICK, 100.0)
+            w.cyan.energy = std.num.min(w.cyan.energy + ENERGY_PER_TICK, 100.0)
+            w.detonate()
+            w.muster()
+            w.fight()
+            w.feed()
+        }
+        w.drift()
+        if w.phase is .Live { w.judge() }
+    }
+    w.tick += 1
+    let now = w.tick
+    w.walls.retain { l => l.until > now }
+    w.blasts.retain { b => b.at + BURST_TICKS > now }
+}
+
+/// Fighting strength of each side in each combat cell.
+priv fn World.muster(mut w: World) {
+    for s in mut w.strength { s = 0.0 }
+    for i in 0..w.x.len() {
+        let c = combat_cell(w.x[i], w.y[i]) * 2 + w.side[i].to_u64()
+        w.strength[c] += if w.weak[i] > 0 { 0.25 } else { 1.0 }
+    }
+}
+
+@inline
+priv fn combat_cell(x: f32, y: f32) -> u64 {
+    std.num.min((y * 0.2).to_u64(), CH - 1) * CW + std.num.min((x * 0.2).to_u64(), CW - 1)
+}
+
+priv fn World.fight(mut w: World) {
+    for i in 0..w.x.len() {
+        if w.weak[i] > 0 { w.weak[i] -= 1 }
+        let c = combat_cell(w.x[i], w.y[i]) * 2
+        let s = w.side[i].to_u64()
+        let own = w.strength[c + s]
+        let foe = w.strength[c + 1 - s]
+        if foe < 3.0 || foe < own * EDGE { continue }
+        let odds = std.num.min(foe / (own + 1.0), 6.0)
+        if w.rng.unit().to_f32() < odds * FLIP {
+            w.side[i] = (1 - s).to_u8()
+            w.weak[i] = 0
+            if s == 0 { w.red.count -= 1; w.cyan.count += 1 } else { w.cyan.count -= 1; w.red.count += 1 }
+            w.flips.push(i)
+        }
+    }
+}
+
+priv fn World.detonate(mut w: World) {
+    for b in 0..w.blasts.len() {
+        let blast = w.blasts[b]
+        if blast.at != w.tick { continue }
+        let hit: u64 = 0
+        let foe = blast.team.other().idx().to_u8()
+        for i in 0..w.x.len() {
+            if w.side[i] != foe { continue }
+            let dx = w.x[i] - blast.x
+            let dy = w.y[i] - blast.y
+            let d = (dx * dx + dy * dy).sqrt()
+            if d >= SHOCK_RADIUS { continue }
+            let kick = (2.6 - 1.4 * d / SHOCK_RADIUS) / (d + 0.01)
+            w.vx[i] += dx * kick
+            w.vy[i] += dy * kick
+            w.weak[i] = WEAK_TICKS
+            hit += 1
+        }
+        w.note(Event { tick: w.tick, team: .Some(blast.team), what: .Burned(hit), x: blast.x, y: blast.y })
+    }
+}
+
+/// Sources belong to whoever is clearly more numerous on them, and give that side particles.
+priv fn World.feed(mut w: World) {
+    if w.tick % FEED_TICKS != 0 { return }
+    for k in 0..w.sources.len() {
+        let s = w.sources[k]
+        s.red = 0
+        s.cyan = 0
+        for i in 0..w.x.len() {
+            let dx = w.x[i] - s.x
+            let dy = w.y[i] - s.y
+            if dx * dx + dy * dy < s.radius * s.radius {
+                if w.side[i] == 0 { s.red += 1 } else { s.cyan += 1 }
+            }
+        }
+        let holder: Option<Team> =
+            if s.red >= 10 && s.red * 2 > s.cyan * 3 { .Some(.Red) }
+            else if s.cyan >= 10 && s.cyan * 2 > s.red * 3 { .Some(.Cyan) }
+            else if s.red + s.cyan < 10 { s.holder }
+            else { .None }
+        if holder is .Some(t) && holder != s.holder { w.note(Event { tick: w.tick, team: .Some(t), what: .Took(k), x: s.x, y: s.y }) }
+        s.holder = holder
+        w.sources[k] = s
+        if holder is .Some(t) && w.x.len() < MAX_PARTICLES {
+            let dx = w.rng.unit().to_f32() * 6.0 - 3.0
+            let dy = w.rng.unit().to_f32() * 6.0 - 3.0
+            w.spawn(s.x + dx, s.y + dy, t)
+        }
+    }
+}
+
+priv fn World.squeeze(mut w: World) {
+    for p in mut w.press { p = 0.0 }
+    for i in 0..w.x.len() {
+        let c = std.num.min((w.y[i] * 0.5).to_u64(), PH - 1) * PW + std.num.min((w.x[i] * 0.5).to_u64(), PW - 1)
+        w.press[c] += 1.0
+    }
+    for y in 0..PH {
+        let up = if y == 0 { y } else { y - 1 }
+        let down = if y + 1 == PH { y } else { y + 1 }
+        for x in 0..PW {
+            let k = y * PW + x
+            if !w.ground.open[k] { continue }
+            let l = if x == 0 { k } else { k - 1 }
+            let r = if x + 1 == PW { k } else { k + 1 }
+            w.blur[k] = w.press[k] * 0.4 + 0.15 * (w.press[w.inner(l, k)] + w.press[w.inner(r, k)] + w.press[w.inner(up * PW + x, k)] + w.press[w.inner(down * PW + x, k)])
+        }
+    }
+}
+
+/// Cell `k`, or `own` when `k` is in a ridge, so its empty inside does not draw anyone in.
+@inline
+priv fn World.inner(w: World, k: u64, own: u64) -> u64 { if w.ground.open[k] { k } else { own } }
+
+/// Moves everything: beacons, pressure, wind, then ridges and walls.
+priv fn World.drift(mut w: World) {
+    w.squeeze()
+    for i in 0..CW * CH {
+        w.wind_x[i] = w.wind_x[i] * 0.97 + (w.rng.unit().to_f32() - 0.5) * 0.5
+        w.wind_y[i] = w.wind_y[i] * 0.97 + (w.rng.unit().to_f32() - 0.5) * 0.5
+    }
+    let red = w.red.beacons
+    let cyan = w.cyan.beacons
+    for i in 0..w.x.len() {
+        let x = w.x[i]
+        let y = w.y[i]
+        let (ax, ay) = if w.side[i] == 0 { w.steer(x, y, red, 0) } else { w.steer(x, y, cyan, 4) }
+        let px = std.num.min((x * 0.5).to_u64(), PW - 1)
+        let py = std.num.min((y * 0.5).to_u64(), PH - 1)
+        let k = py * PW + px
+        let l = w.blur[w.inner(if px == 0 { k } else { k - 1 }, k)]
+        let r = w.blur[w.inner(if px + 1 == PW { k } else { k + 1 }, k)]
+        let u = w.blur[w.inner(if py == 0 { k } else { k - PW }, k)]
+        let d = w.blur[w.inner(if py + 1 == PH { k } else { k + PW }, k)]
+        let c = combat_cell(x, y)
+        // A little spread in how hard each one pulls shears the crowd into streams.
+        let zeal = 0.8 + (i * 7919 % 64).to_f32() * 0.00625
+        let vx = (w.vx[i] + ax * zeal + (l - r) * PRESSURE + w.wind_x[c] * WIND) * DRAG
+        let vy = (w.vy[i] + ay * zeal + (u - d) * PRESSURE + w.wind_y[c] * WIND) * DRAG
+        vx = std.num.clamp(vx, -MAX_SPEED, MAX_SPEED)
+        vy = std.num.clamp(vy, -MAX_SPEED, MAX_SPEED)
+        let nx = x + vx
+        let ny = y + vy
+        nx = std.num.clamp(nx, 0.5, MAP_W - 0.5)
+        ny = std.num.clamp(ny, 0.5, MAP_H - 0.5)
+        if w.ground.depth_at(nx, ny) > -0.4 {
+            for _ in 0..2 {
+                let over = w.ground.depth_at(nx, ny) + 0.4
+                if over <= 0.0 { break }
+                let (ux, uy) = w.ground.uphill(nx, ny)
+                nx = std.num.clamp(nx - ux * over, 0.5, MAP_W - 0.5)
+                ny = std.num.clamp(ny - uy * over, 0.5, MAP_H - 0.5)
+                // The ridge takes the speed towards it and leaves the rest, so crowds slide along.
+                let hit = std.num.max(vx * ux + vy * uy, 0.0) * 1.2
+                vx -= ux * hit
+                vy -= uy * hit
+            }
+            // A tight corner: stay put.
+            if w.ground.depth_at(nx, ny) > 0.0 { nx = x; ny = y }
+        }
+        // After the ridges, which could otherwise push someone round the end of a wall.
+        for wall in w.walls {
+            if wall.team.idx() == w.side[i].to_u64() || !crosses(x, y, nx, ny, wall) { continue }
+            nx = x
+            ny = y
+            vx = -vx * 0.6
+            vy = -vy * 0.6
+            break
+        }
+        w.x[i] = nx
+        w.y[i] = ny
+        w.vx[i] = vx
+        w.vy[i] = vy
+    }
+}
+
+/// The pull of a side's beacons at a point: the nearest pull or vortex, by the way round the
+/// ridges, leads, and pushes add up. A side with nothing to follow gathers where it started. `base` is the
+/// side's first route.
+priv fn World.steer(w: World, x: f32, y: f32, beacons: [Beacon], base: u64) -> (f32, f32) {
+    let ax: f32 = 0.0
+    let ay: f32 = 0.0
+    let lead = Beacon { x: if base == 0 { HOME_X } else { MAP_W - HOME_X }, y: HOME_Y, radius: 17.0 }
+    let k = route_cell(x, y)
+    let way = base + 3
+    let near: f32 = 1.0e9
+    for i in 0..3 {
+        let b = beacons[i]
+        if !b.on { continue }
+        if b.mode is .Push {
+            let dx = b.x - x
+            let dy = b.y - y
+            let q = dx * dx + dy * dy
+            if q < b.radius * b.radius {
+                let d = q.sqrt() + 0.01
+                ax -= dx / d * PULL * 2.0
+                ay -= dy / d * PULL * 2.0
+            }
+        } else if w.routes[base + i][k] < near {
+            near = w.routes[base + i][k]
+            lead = b
+            way = base + i
+        }
+    }
+    let dx = lead.x - x
+    let dy = lead.y - y
+    let d = (dx * dx + dy * dy).sqrt() + 0.01
+    let far = w.routes[way][k]
+    let (ux, uy) = if far > d * 1.12 + 3.0 && w.ground.open[k] { w.along(way, k) } else { (dx / d, dy / d) }
+    let pull = std.num.min(std.num.max(d, far) / lead.radius, 1.0) * PULL
+    if lead.mode is .Vortex && d < lead.radius * 1.6 {
+        // Round the ring at three quarters of the radius.
+        let hold = std.num.clamp((d - lead.radius * 0.75) / lead.radius * 3.0, -1.0, 1.0) * PULL
+        (ax + ux * hold - uy * PULL * 1.3, ay + uy * hold + ux * PULL * 1.3)
+    } else {
+        (ax + ux * pull, ay + uy * pull)
+    }
+}
+
+/// The way down route `way` from cell `k`: round a ridge rather than into it.
+priv fn World.along(w: World, way: u64, k: u64) -> (f32, f32) {
+    let x = k % RW
+    let l = w.inner(if x == 0 { k } else { k - 1 }, k)
+    let r = w.inner(if x + 1 == RW { k } else { k + 1 }, k)
+    let u = w.inner(if k < RW { k } else { k - RW }, k)
+    let d = w.inner(if k + RW >= RW * RH { k } else { k + RW }, k)
+    let gx = w.routes[way][l] - w.routes[way][r]
+    let gy = w.routes[way][u] - w.routes[way][d]
+    let n = (gx * gx + gy * gy).sqrt() + 0.0001
+    (gx / n, gy / n)
+}
+
+priv fn turn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+priv fn crosses(x: f32, y: f32, nx: f32, ny: f32, w: Wall) -> bool {
+    let a = turn(w.x1, w.y1, w.x2, w.y2, x, y)
+    let b = turn(w.x1, w.y1, w.x2, w.y2, nx, ny)
+    if (a > 0.0) == (b > 0.0) { return false }
+    let c = turn(x, y, nx, ny, w.x1, w.y1)
+    let d = turn(x, y, nx, ny, w.x2, w.y2)
+    (c > 0.0) != (d > 0.0)
+}
+
+priv fn World.judge(mut w: World) {
+    let all = w.red.count + w.cyan.count
+    let lead: Team = if w.red.count >= w.cyan.count { .Red } else { .Cyan }
+    let most = std.num.max(w.red.count, w.cyan.count)
+    let swept = most * 100 > all * 85
+    if !swept && w.ticks_left() > 1 { return }
+    w.phase = .Over
+    w.ended = w.tick
+    if w.red.count != w.cyan.count {
+        w.winner = .Some(lead)
+        w.note(Event { tick: w.tick, team: .Some(lead), what: .Ended })
+    } else {
+        w.note(Event { tick: w.tick, team: .None, what: .Ended })
+    }
+}
+
+/// A point as text, in whole units.
+priv fn at(x: f32, y: f32) -> str { "(${x.to_i64()}, ${y.to_i64()})" }
+
+/// A coordinate to a tenth inside `lo..hi`, so the log holds exactly what was played.
+priv fn snap(v: f32, lo: f32, hi: f32) -> f32 {
+    let safe = if v.is_nan() { lo } else { std.num.clamp(v, lo, hi) }
+    (safe * 10.0 + 0.5).to_i64().to_f32() / 10.0
+}
+
+priv fn tenths(v: f32) -> i64 { (v * 10.0 + 0.5).to_i64() }
+
+priv fn World.order(mut w: World, team: Team, move c: Command) -> str fails { Refused } {
+    if w.phase is .Over { fail Refused { why: "the match is over" } }
+    let now = w.tick
+    let me = if team is .Red { std.mem.replace(mut w.red, Side {}) } else { std.mem.replace(mut w.cyan, Side {}) }
+    let got = try { me.play(mut w, now, team, move c)? } catch {
+        Refused { why } => {
+            if team is .Red { w.red = me } else { w.cyan = me }
+            fail Refused { why }
+        },
+    }
+    me.orders += 1
+    if team is .Red { w.red = me } else { w.cyan = me }
+    got
+}
+
+pub struct Refused { why: str }
+
+priv fn Side.play(mut me: Side, mut w: World, now: u64, team: Team, move c: Command) -> str fails { Refused } {
+    let tag = if team is .Red { "red" } else { "cyan" }
+    match c {
+        .Taunt(text) => {
+            let line = one_line(text, TAUNT_MAX)
+            if line == "" { fail Refused { why: "say something" } }
+            w.log.push("$now $tag taunt $line")
+            w.chat.push(Chat { tick: now, team, voice: .Taunt, text: line.clone() })
+            me.taunt = line
+            return "said"
+        },
+        _ => {},
+    }
+    if w.phase is .Waiting { fail Refused { why: "the fight has not started; call observe until phase is live" } }
+    match c {
+        .Beacon { slot, x, y, mode, radius } => {
+            if slot < 1 || slot > 3 { fail Refused { why: "slot must be 1, 2 or 3" } }
+            let b = me.beacons[slot - 1]
+            if b.ready > now { fail Refused { why: "beacon $slot is on cooldown for ${secs(b.ready - now)}s" } }
+            let (ix, iy) = w.ground.settle(snap(x, 0.0, MAP_W), snap(y, 0.0, MAP_H))
+            let bx = snap(ix, 0.0, MAP_W)
+            let by = snap(iy, 0.0, MAP_H)
+            let br = snap(radius, 4.0, 40.0)
+            me.beacons[slot - 1] = Beacon { on: true, x: bx, y: by, mode, radius: br, born: now, ready: now + BEACON_CD }
+            w.log.push("$now $tag beacon $slot ${tenths(bx)} ${tenths(by)} ${mode.name()} ${tenths(br)}")
+            w.routes[team.idx() * 4 + slot - 1] = w.ground.route(bx, by)
+            w.note(Event { tick: now, team: .Some(team), what: .Beacon(mode), x: bx, y: by })
+            "beacon $slot: ${mode.name()} near ${place_name(w.place_at(bx, by))} at ${at(bx, by)}, radius ${br.to_i64()}"
+        },
+        .Wall { x1, y1, x2, y2 } => {
+            let ax = snap(x1, 0.0, MAP_W)
+            let ay = snap(y1, 0.0, MAP_H)
+            let bx = snap(x2, 0.0, MAP_W)
+            let by = snap(y2, 0.0, MAP_H)
+            let len = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+            if len < 4.0 || len > 70.0 { fail Refused { why: "a wall must be 4 to 70 units long; this one is ${len.to_i64()}" } }
+            if me.wall_ready > now { fail Refused { why: "walls are on cooldown for ${secs(me.wall_ready - now)}s" } }
+            let cost = 10.0 + len * 0.4
+            me.spend(cost, "a wall that long")?
+            me.wall_ready = now + WALL_CD
+            w.walls.push(Wall { team, x1: ax, y1: ay, x2: bx, y2: by, until: now + WALL_LIFE })
+            w.log.push("$now $tag wall ${tenths(ax)} ${tenths(ay)} ${tenths(bx)} ${tenths(by)}")
+            w.note(Event { tick: now, team: .Some(team), what: .Wall, x: (ax + bx) / 2.0, y: (ay + by) / 2.0 })
+            "the wall holds for 8s and stops enemies only; it cost ${cost.to_i64()} energy"
+        },
+        .Shockwave { x, y } => {
+            let bx = snap(x, 0.0, MAP_W)
+            let by = snap(y, 0.0, MAP_H)
+            if me.shock_ready > now { fail Refused { why: "shockwave is on cooldown for ${secs(me.shock_ready - now)}s" } }
+            me.spend(SHOCK_COST, "a shockwave")?
+            me.shock_ready = now + SHOCK_CD
+            w.blasts.push(Blast { team, x: bx, y: by, at: now + SHOCK_CHARGE })
+            w.log.push("$now $tag shockwave ${tenths(bx)} ${tenths(by)}")
+            w.note(Event { tick: now, team: .Some(team), what: .Charging, x: bx, y: by })
+            "shockwave charging at ${at(bx, by)}: hits enemies within 20 units in 1.5s"
+        },
+        .Taunt(_) => "",
+    }
+}
+
+priv fn Side.spend(mut me: Side, cost: f32, what: str) fails { Refused } {
+    if me.energy < cost { fail Refused { why: "$what costs ${cost.to_i64()} energy; you have ${me.energy.to_i64()}" } }
+    me.energy -= cost
+}
+
+/// `text` on one line, without control characters, cut to `most` characters.
+priv fn one_line(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { break }
+        // C0, DEL and C1 would reach the terminal; the bidi overrides would scramble the ticker.
+        let bad = c < 32 || (c >= 127 && c < 160) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0x2028 || c == 0x2029
+        std.text.push_scalar(mut out, if bad { ' ' } else { c })
+        n += 1
+    }
+    out.trim()
+}
+
+/// Puts a line in the chat. It changes nothing in the match, but a replay shows it again.
+pub fn World.hear(mut w: World, team: Team, voice: Voice, text: str) {
+    let line = one_line(text, CHAT_MAX)
+    // Claude reports a failure twice, as a message and as its result.
+    let said = w.chat.len() > 0 && w.chat[w.chat.len() - 1].team == team && w.chat[w.chat.len() - 1].text == line
+    if line == "" || said { return }
+    w.log.push("${w.tick} ${if team is .Red { "red" } else { "cyan" }} ${if voice is .Note { "note" } else { "says" }} $line")
+    w.chat.push(Chat { tick: w.tick, team, voice, text: line })
+}
+
+/// Ticks as seconds to a tenth.
+priv fn secs(ticks: u64) -> f64 { (ticks * 10 / TPS).to_f64() / 10.0 }
+
+/// Plays an order now, if the rules allow it.
+pub fn World.command(mut w: World, team: Team, move c: Command) -> Verdict {
+    let (ok, note) = try { (true, w.order(team, move c)?) } catch { Refused { why } => (false, why) }
+    let energy = if team is .Red { w.red.energy } else { w.cyan.energy }
+    Verdict { ok, note, energy: energy.to_u64(), time_left_s: secs(w.ticks_left()) }
+}
+
+priv fn left(at: u64, now: u64) -> f64 { if at > now { secs(at - now) } else { 0.0 } }
+
+priv fn beacon_views(s: Side, now: u64) -> Vec<BeaconView> {
+    let out: Vec<BeaconView> = []
+    for i in 0..3 {
+        let b = s.beacons[i]
+        if b.on { out.push(BeaconView { slot: i + 1, x: b.x.to_i64(), y: b.y.to_i64(), mode: b.mode.name(), radius: b.radius.to_i64(), age_s: secs(now - b.born) }) }
+    }
+    out
+}
+
+/// Whether any open ground is in cell (x, y) of the 8x5 grid.
+priv fn World.cell_open(w: World, x: u64, y: u64) -> bool {
+    for v in 0..5 {
+        for u in 0..5 { if w.ground.depth_at((x * 20 + u * 4 + 2).to_f32(), (y * 20 + v * 4 + 2).to_f32()) < 0.0 { return true } }
+    }
+    false
+}
+
+/// The ground as text, 4x4 units a letter: `#` ridge, `.` open, the core as O, wells by number, the bases as R and C.
+pub fn World.sketch(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 0..25 {
+        let row = ""
+        for x in 0..40 {
+            let cx = x.to_f32() * 4.0 + 2.0
+            let cy = y.to_f32() * 4.0 + 2.0
+            let k = w.place_at(cx, cy)
+            let (px, py) = if k < 5 { (w.sources[k].x, w.sources[k].y) } else if k == 5 { (HOME_X, HOME_Y) } else { (MAP_W - HOME_X, HOME_Y) }
+            let here = (px - cx).abs() <= 2.0 && (py - cy).abs() <= 2.0
+            row.push(if here { "O1342RC"[k..k + 1] } else if w.ground.depth_at(cx, cy) > 0.0 { "#" } else { "." })
+        }
+        out.push(row)
+    }
+    out
+}
+
+pub fn World.observe(w: World, team: Team) -> Observation {
+    let now = w.tick
+    let me = if team is .Red { w.red } else { w.cyan }
+    let foe = if team is .Red { w.cyan } else { w.red }
+    let cells: [u64; 80] = [0; 80]
+    for i in 0..w.x.len() {
+        let c = std.num.min((w.y[i] * 0.05).to_u64(), 4) * 8 + std.num.min((w.x[i] * 0.05).to_u64(), 7)
+        cells[c * 2 + (if w.side[i].to_u64() == team.idx() { 0 } else { 1 })] += 1
+    }
+    let grid: Vec<str> = []
+    for y in 0..5 {
+        let row = ""
+        for x in 0..8 {
+            if x > 0 { row.push(" ") }
+            let c = (y * 8 + x) * 2
+            row.push(if w.cell_open(x, y) { "${cells[c]}/${cells[c + 1]}" } else { "--" })
+        }
+        grid.push(row)
+    }
+    let o = Observation {
+        phase: match w.phase { .Waiting => "waiting", .Live => "live", .Over => "over" },
+        you: team.name(), winner: if w.winner is .Some(t) { t.name() } else { "" },
+        time_left_s: secs(w.ticks_left()), mine: me.count, enemy: foe.count, energy: me.energy.to_u64(),
+        cooldowns: Cooldowns {
+            beacon_s: [left(b.ready, now) for b in me.beacons],
+            wall_s: left(me.wall_ready, now), shockwave_s: left(me.shock_ready, now),
+        },
+        grid, sources: [], my_beacons: beacon_views(me, now), enemy_beacons: beacon_views(foe, now),
+        my_walls: [], enemy_walls: [], my_shockwaves: [], enemy_shockwaves: [], events: [], enemy_taunt: foe.taunt.clone(),
+    }
+    for k in 0..w.sources.len() {
+        let s = w.sources[k]
+        let holder = if s.holder is .Some(t) { if t == team { "you" } else { "enemy" } } else { "nobody" }
+        let (mine, enemy) = if team is .Red { (s.red, s.cyan) } else { (s.cyan, s.red) }
+        o.sources.push(SourceView { name: PLACES[k].clone(), x: s.x.to_i64(), y: s.y.to_i64(), radius: s.radius.to_i64(), holder, mine, enemy })
+    }
+    for l in w.walls {
+        let v = WallView { x1: l.x1.to_i64(), y1: l.y1.to_i64(), x2: l.x2.to_i64(), y2: l.y2.to_i64(), left_s: left(l.until, now) }
+        if l.team == team { o.my_walls.push(v) } else { o.enemy_walls.push(v) }
+    }
+    for b in w.blasts {
+        if b.at < now { continue }
+        let v = BlastView { x: b.x.to_i64(), y: b.y.to_i64(), radius: SHOCK_RADIUS.to_i64(), hits_in_s: left(b.at, now) }
+        if b.team == team { o.my_shockwaves.push(v) } else { o.enemy_shockwaves.push(v) }
+    }
+    for e in w.events {
+        let who = if e.team is .Some(t) { if t == team { "you: " } else { "ENEMY: " } } else { "" }
+        o.events.push("${secs(now - e.tick)}s ago $who${e.text()}")
+    }
+    o
+}

@@ -1,0 +1,134 @@
+/// The screen before a fight: who fights for each side, and on which model.
+namespace bloodswarm
+
+priv struct Choice {
+    /// Index into `Lobby.runtimes`.
+    runtime: u64 = 0
+    /// Index into the models that match `filter`.
+    model: u64 = 0
+    filter: str = ""
+}
+
+pub struct Lobby {
+    runtimes: Vec<Runtime>
+    models: Vec<Vec<str>>
+    red: Choice
+    cyan: Choice
+    at: Team = .Red
+}
+
+@derive(Copy, Eq)
+pub enum LobbyKey { Stay, Fight, Leave }
+
+/// Offers the runtimes that are installed, starting from `red` and `cyan`.
+pub fn Lobby.open(red: Pick, cyan: Pick) -> Lobby needs { std.sys.Env, std.sys.Fs } {
+    let l = Lobby { runtimes: [], models: [], red: Choice {}, cyan: Choice {} }
+    for r in RUNTIMES {
+        if !r.installed() { continue }
+        l.runtimes.push(r)
+        l.models.push(r.models())
+    }
+    l.red = l.find(red)
+    l.cyan = l.find(cyan)
+    l
+}
+
+priv fn Lobby.find(mut l: Lobby, p: Pick) -> Choice {
+    for i in 0..l.runtimes.len() {
+        if l.runtimes[i] != p.runtime { continue }
+        for m in 0..l.models[i].len() { if l.models[i][m] == p.model { return Choice { runtime: i, model: m } } }
+        // A model the list lacks is still the viewer's to ask for.
+        l.models[i].push(p.model.clone())
+        return Choice { runtime: i, model: l.models[i].len() - 1 }
+    }
+    Choice {}
+}
+
+/// Takes in the models `scout` found.
+pub fn Lobby.learn(mut l: Lobby, cursor_models: Vec<str>) {
+    for i in 0..l.runtimes.len() {
+        if !(l.runtimes[i] is .Cursor) { continue }
+        for m in cursor_models { if !l.models[i].contains(m) { l.models[i].push(m.clone()) } }
+    }
+}
+
+priv fn Lobby.matching(l: Lobby, c: Choice) -> Vec<str> {
+    let want = c.filter
+    [m.clone() for m in l.models[c.runtime] if want == "" || m.contains(want)]
+}
+
+pub fn Lobby.pick(l: Lobby, team: Team) -> Pick {
+    let c = if team is .Red { l.red } else { l.cyan }
+    let shown = l.matching(c)
+    Pick { runtime: l.runtimes[c.runtime], model: if c.model < shown.len() { shown[c.model].clone() } else { "" } }
+}
+
+pub fn Lobby.key(mut l: Lobby, code: u32) -> LobbyKey {
+    if code == terminal.KEY_ESCAPE { return .Leave }
+    if code == terminal.KEY_TAB { l.at = l.at.other(); return .Stay }
+    let c = (if l.at is .Red { l.red } else { l.cyan }).clone()
+    let shown = l.matching(c).len()
+    if code == terminal.KEY_ENTER {
+        // Nothing matches the filter: there is no model to fight with.
+        return if l.matching(l.red).len() == 0 || l.matching(l.cyan).len() == 0 { .Stay } else { .Fight }
+    }
+    let n = l.runtimes.len()
+    if code == terminal.KEY_LEFT { c = Choice { runtime: (c.runtime + n - 1) % n } }
+    else if code == terminal.KEY_RIGHT { c = Choice { runtime: (c.runtime + 1) % n } }
+    else if code == terminal.KEY_UP { if shown > 0 { c.model = (c.model + shown - 1) % shown } }
+    else if code == terminal.KEY_DOWN { if shown > 0 { c.model = (c.model + 1) % shown } }
+    else if code == terminal.KEY_BACKSPACE {
+        if c.filter != "" { c.filter = c.filter[0..c.filter.len() - 1].clone() }
+        c.model = 0
+    } else if code > ' ' && code < 127 && c.filter.len() < 24 {
+        std.text.push_scalar(mut c.filter, code)
+        c.model = 0
+    }
+    if l.at is .Red { l.red = c } else { l.cyan = c }
+    .Stay
+}
+
+priv const LIST_ROWS: u64 = 9
+priv const COLUMN: u64 = 34
+/// Rows the lobby takes under its logo.
+pub const LOBBY_ROWS: u64 = 15
+
+/// Writes the choices over what `p` painted last.
+pub fn Lobby.paint(l: Lobby, p: Painter, mut g: terminal.Grid) {
+    if g.cols < COLUMN * 2 + 4 || g.rows < LOBBY_ROWS + 5 {
+        let _ = terminal.put_str_clipped(mut g, 0, 0, g.cols, "the lobby needs ${COLUMN * 2 + 4}x${LOBBY_ROWS + 5}", terminal.default_style())
+        return
+    }
+    let (y, _) = lobby_place(g.cols, g.rows)
+    let mid = g.cols / 2
+    l.column(p, mut g, mid - COLUMN, y, .Red)
+    l.column(p, mut g, mid + 4, y, .Cyan)
+    p.centred(mut g, mid, y, "vs", GREY_INK, false)
+    p.centred(mut g, mid, y + LOBBY_ROWS - 1, "tab side   ←→ agent   ↑↓ model   type to search   enter fight   esc quit", GREY_INK, false)
+}
+
+priv fn Lobby.column(l: Lobby, p: Painter, mut g: terminal.Grid, x: u64, y: u64, team: Team) {
+    let c = if team is .Red { l.red } else { l.cyan }
+    let here = l.at == team
+    let hot = if here { ink(team) } else { mix(NIGHT, ink(team), 0.55) }
+    let plain = if here { WHITE_INK } else { GREY_INK }
+    let room = COLUMN - 4
+    let r = l.runtimes[c.runtime]
+    let _ = p.text(mut g, x, y, room, team.name(), hot, true)
+    let _ = p.text(mut g, x, y + 1, room, if here { "‹ ${r.name()} ›" } else { r.name() }, plain, true)
+    if r is .Bot | .Own {
+        let _ = p.text(mut g, x, y + 3, room, if r is .Bot { "built in, needs no agent" } else { "connect an agent of your own" }, GREY_INK)
+        return
+    }
+    let shown = l.matching(c)
+    if c.filter != "" { let _ = p.text(mut g, x, y + 2, room, "/${c.filter}", hot) }
+    if shown.len() == 0 { let _ = p.text(mut g, x, y + 3, room, "no such model", GREY_INK) }
+    let first = if c.model < LIST_ROWS { 0 } else { c.model - LIST_ROWS + 1 }
+    for i in first..std.num.min(shown.len(), first + LIST_ROWS) {
+        let name = if shown[i] == "" { "default model" } else { shown[i].clone() }
+        let on = i == c.model
+        if on { let _ = p.text(mut g, x, y + 3 + i - first, 1, "▍", hot) }
+        let _ = p.text(mut g, x + 2, y + 3 + i - first, room - 2, name, if on { plain } else { mix(NIGHT, GREY_INK, 0.75) }, on)
+    }
+    if shown.len() > first + LIST_ROWS { let _ = p.text(mut g, x + 2, y + 3 + LIST_ROWS, room, "+${shown.len() - first - LIST_ROWS} more", DIM_INK) }
+}

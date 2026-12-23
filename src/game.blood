@@ -1,0 +1,75 @@
+/// The contract between the simulation, the MCP server and the screen.
+namespace bloodswarm
+
+pub const MAP_W: f32 = 160.0
+pub const MAP_H: f32 = 100.0
+/// Simulation ticks per second; a match only ever moves in whole ticks.
+pub const TPS: u64 = 60
+
+@derive(Copy, Eq)
+pub enum Team { Red, Cyan }
+
+pub fn Team.other(t: Team) -> Team { if t is .Red { .Cyan } else { .Red } }
+pub fn Team.idx(t: Team) -> u64 { if t is .Red { 0 } else { 1 } }
+pub fn Team.name(t: Team) -> str { if t is .Red { "RED" } else { "CYAN" } }
+
+@derive(Copy, Eq)
+pub enum Mode { Pull, Push, Vortex }
+
+pub fn Mode.name(m: Mode) -> str {
+    match m { .Pull => "pull", .Push => "push", .Vortex => "vortex" }
+}
+
+/// What a fighter can order. `World.command` checks every number itself.
+pub enum Command {
+    Beacon { slot: u64, x: f32, y: f32, mode: Mode, radius: f32 }
+    Wall { x1: f32, y1: f32, x2: f32, y2: f32 }
+    Shockwave { x: f32, y: f32 }
+    Taunt { text: str }
+}
+
+/// The answer to an order: whether it took effect, and one line saying why or what happens next.
+@derive(std.Json)
+pub struct Verdict { ok: bool, note: str, energy: u64, time_left_s: f64 }
+
+@derive(std.Json)
+pub struct Cooldowns { beacon_s: Vec<f64>, wall_s: f64, shockwave_s: f64 }
+
+@derive(std.Json)
+pub struct SourceView { name: str, x: i64, y: i64, radius: i64, holder: str, mine: u64, enemy: u64 }
+
+@derive(std.Json)
+pub struct BeaconView { slot: u64, x: i64, y: i64, mode: str, radius: i64, age_s: f64 }
+
+@derive(std.Json)
+pub struct WallView { x1: i64, y1: i64, x2: i64, y2: i64, left_s: f64 }
+
+@derive(std.Json)
+pub struct BlastView { x: i64, y: i64, radius: i64, hits_in_s: f64 }
+
+/// The tactical cut `observe()` returns, from one team's side.
+@derive(std.Json)
+pub struct Observation {
+    /// "waiting" until both fighters are in, then "live", then "over".
+    phase: str
+    you: str
+    winner: str
+    time_left_s: f64
+    mine: u64
+    enemy: u64
+    energy: u64
+    cooldowns: Cooldowns
+    /// 5 rows of 8 cells ("mine/enemy" counts), each cell 20x20 map units, top row first; "--" is
+    /// solid ground.
+    grid: Vec<str>
+    sources: Vec<SourceView>
+    my_beacons: Vec<BeaconView>
+    enemy_beacons: Vec<BeaconView>
+    my_walls: Vec<WallView>
+    enemy_walls: Vec<WallView>
+    my_shockwaves: Vec<BlastView>
+    enemy_shockwaves: Vec<BlastView>
+    /// Oldest first, at most 5.
+    events: Vec<str>
+    enemy_taunt: str
+}
